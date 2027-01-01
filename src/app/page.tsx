@@ -1,7 +1,31 @@
 'use client';
 
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
-import { ChevronDown, Compass, RotateCcw, SlidersHorizontal, Sparkles } from 'lucide-react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  Check,
+  ChevronDown,
+  Cloud,
+  Compass,
+  ExternalLink,
+  LogIn,
+  LogOut,
+  RotateCcw,
+  SlidersHorizontal,
+  Sparkles,
+  X,
+} from 'lucide-react';
+import { onAuthStateChanged, User } from 'firebase/auth';
+import {
+  collection,
+  deleteDoc,
+  doc,
+  onSnapshot,
+  query,
+  serverTimestamp,
+  setDoc,
+  updateDoc,
+  where,
+} from 'firebase/firestore';
 import {
   MedTechProduct,
   PhysicianScenario,
@@ -18,14 +42,42 @@ import {
   getPhysTamAnnual,
   getScenarioKey,
 } from '@/lib/territoryMath';
+import {
+  auth,
+  db,
+  handleFirestoreError,
+  OperationType,
+  sanitizeDocId,
+  signInWithGoogle,
+  signOutUser,
+} from '@/lib/firebase';
 import TerritoryMap from '@/components/TerritoryMap';
 import QuotaCommandBar from '@/components/QuotaCommandBar';
 import AccountInspector from '@/components/AccountInspector';
 import ProductRepositoryModal from '@/components/ProductRepositoryModal';
 
-const STORAGE_KEY = 'territoryiq_state_v1';
+const VALID_MODES: VolumeMode[] = ['target', 'adjacent', 'all'];
+const VALID_STAGES: PhysicianScenario['stage'][] = ['target', 'evaluating', 'converting', 'champion'];
+
+function serializeTerritorySafe(ds: TerritoryDataset): string {
+  const full = JSON.stringify(ds);
+  if (full.length <= 245000) return full;
+  // Trim trailing lowest-priority hospitals only if a huge statewide dataset nears the 250 KB doc bound
+  const copy: TerritoryDataset = { ...ds, hospitals: [...ds.hospitals] };
+  while (copy.hospitals.length > 1 && JSON.stringify(copy).length > 245000) {
+    copy.hospitals.pop();
+  }
+  return JSON.stringify(copy).slice(0, 249500);
+}
 
 export default function HomePage() {
+  const [user, setUser] = useState<User | null>(null);
+  const [authReady, setAuthReady] = useState<boolean>(false);
+  const [signingIn, setSigningIn] = useState<boolean>(false);
+  const [authNotice, setAuthNotice] = useState<{ message: string; standaloneUrl?: string } | null>(null);
+  const [syncState, setSyncState] = useState<'idle' | 'saving' | 'saved'>('idle');
+  const [hasUnsavedDraft, setHasUnsavedDraft] = useState<boolean>(false);
+
   const [customProducts, setCustomProducts] = useState<MedTechProduct[]>([]);
   const [savedDatasets, setSavedDatasets] = useState<TerritoryDataset[]>([DEFAULT_WACO_VALLEY_DATASET]);
   const [activeDatasetId, setActiveDatasetId] = useState<string>(DEFAULT_WACO_VALLEY_DATASET.id);
@@ -44,51 +96,24 @@ export default function HomePage() {
   const [repoOpen, setRepoOpen] = useState<boolean>(false);
   const [isBuilding, setIsBuilding] = useState<boolean>(false);
   const [buildError, setBuildError] = useState<string | null>(null);
-  const [hydrated, setHydrated] = useState<boolean>(false);
 
-  // Hydrate saved scenarios, custom products, and built territories from localStorage
-  useEffect(() => {
-    try {
-      const raw = localStorage.getItem(STORAGE_KEY);
-      if (raw) {
-        const parsed = JSON.parse(raw);
-        if (Array.isArray(parsed.customProducts)) setCustomProducts(parsed.customProducts);
-        if (Array.isArray(parsed.savedDatasets) && parsed.savedDatasets.length > 0) {
-          setSavedDatasets(parsed.savedDatasets);
-          if (parsed.activeDatasetId) setActiveDatasetId(parsed.activeDatasetId);
-        }
-        if (parsed.scenarios && typeof parsed.scenarios === 'object') setScenarios(parsed.scenarios);
-        if (typeof parsed.quotaUnits === 'number') setQuotaUnits(parsed.quotaUnits);
-        if (typeof parsed.asp === 'number') setAsp(parsed.asp);
-        if (typeof parsed.payerMult === 'number') setPayerMult(parsed.payerMult);
-      }
-    } catch {
-      // ignore corrupt storage
-    } finally {
-      setHydrated(true);
-    }
-  }, []);
+  // Track known Firestore document paths (`collection/docId`) so updates never mutate immutable `createdAt`
+  const knownDocsRef = useRef<Set<string>>(new Set());
+  // Store per-dataset saved quota settings loaded from Firestore
+  const savedSettingsRef = useRef<Record<string, { quotaUnits: number; asp: number; payerMult: number }>>({});
+  // Debounce timers for rapid slider drags and quota inputs
+  const scenarioTimersRef = useRef<Map<string, ReturnType<typeof setTimeout>>>(new Map());
+  const settingsTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const activeDatasetIdRef = useRef<string>(activeDatasetId);
+  const scenariosRef = useRef<Record<string, PhysicianScenario>>(scenarios);
 
-  // Persist user work automatically
   useEffect(() => {
-    if (!hydrated) return;
-    try {
-      localStorage.setItem(
-        STORAGE_KEY,
-        JSON.stringify({
-          customProducts,
-          savedDatasets: savedDatasets.slice(0, 8),
-          activeDatasetId,
-          scenarios,
-          quotaUnits,
-          asp,
-          payerMult,
-        })
-      );
-    } catch {
-      // ignore quota limits
-    }
-  }, [hydrated, customProducts, savedDatasets, activeDatasetId, scenarios, quotaUnits, asp, payerMult]);
+    activeDatasetIdRef.current = activeDatasetId;
+  }, [activeDatasetId]);
+
+  useEffect(() => {
+    scenariosRef.current = scenarios;
+  }, [scenarios]);
 
   const allProducts = useMemo(() => [...customProducts, ...PRODUCT_REPOSITORY], [customProducts]);
 
@@ -101,6 +126,417 @@ export default function HomePage() {
     () => findProductById(dataset.productId, customProducts) || PRODUCT_REPOSITORY[0],
     [dataset.productId, customProducts]
   );
+
+  // Upsert helper that respects immutable fields (`ownerId`, key IDs, `createdAt`) enforced by firestore.rules
+  const upsertDocument = useCallback(
+    async (
+      colName: 'territories' | 'scenarios' | 'customProducts',
+      docId: string,
+      createFields: Record<string, unknown>,
+      mutableFields: Record<string, unknown>
+    ) => {
+      const ref = doc(db, colName, docId);
+      const cacheKey = `${colName}/${docId}`;
+      setSyncState('saving');
+      try {
+        if (knownDocsRef.current.has(cacheKey)) {
+          await updateDoc(ref, { ...mutableFields, updatedAt: serverTimestamp() });
+        } else {
+          try {
+            await setDoc(ref, {
+              ...createFields,
+              ...mutableFields,
+              createdAt: serverTimestamp(),
+              updatedAt: serverTimestamp(),
+            });
+            knownDocsRef.current.add(cacheKey);
+          } catch (createErr) {
+            // If doc already existed on server before initial snapshot settled, fall back cleanly to updateDoc
+            await updateDoc(ref, { ...mutableFields, updatedAt: serverTimestamp() });
+            knownDocsRef.current.add(cacheKey);
+            void createErr;
+          }
+        }
+        setSyncState('saved');
+        setHasUnsavedDraft(false);
+      } catch (err) {
+        setSyncState('idle');
+        setAuthNotice({ message: 'Could not save changes to your cloud plan. Please try again.' });
+        try {
+          handleFirestoreError(err, OperationType.WRITE, cacheKey);
+        } catch {
+          // Structured error logged inside handleFirestoreError
+        }
+      }
+    },
+    []
+  );
+
+  const persistTerritoryDoc = useCallback(
+    async (
+      uid: string,
+      ds: TerritoryDataset,
+      prod: MedTechProduct,
+      qUnits: number,
+      unitAsp: number,
+      pMult: number
+    ) => {
+      const safeDatasetId = (ds.id || 'default').slice(0, 120);
+      const docId = sanitizeDocId(`${uid}_${safeDatasetId}`);
+      const safeState = (ds.stateCode || 'TX').toUpperCase().replace(/[^A-Z]/g, '').slice(0, 4);
+      const createFields = {
+        ownerId: uid,
+        datasetId: safeDatasetId,
+      };
+      const mutableFields = {
+        territoryLabel: (ds.territoryLabel || 'Custom Territory').slice(0, 140),
+        productId: (ds.productId || prod.id).slice(0, 120),
+        productName: (ds.productName || prod.name).slice(0, 160),
+        company: (ds.company || prod.company).slice(0, 120),
+        category: (ds.category || prod.category).slice(0, 100),
+        stateCode: safeState.length >= 2 ? safeState : 'TX',
+        quotaUnits: Math.min(1000000, Math.max(1, Math.round(Number(qUnits) || 120))),
+        asp: Math.min(10000000, Math.max(1, Math.round(Number(unitAsp) || 32000))),
+        payerMult: Math.min(5.0, Math.max(1.0, Number(Number(pMult || 2.0).toFixed(2)))),
+        datasetJson: serializeTerritorySafe(ds),
+      };
+      await upsertDocument('territories', docId, createFields, mutableFields);
+    },
+    [upsertDocument]
+  );
+
+  const persistScenarioDoc = useCallback(
+    async (
+      uid: string,
+      dsId: string,
+      volMode: VolumeMode,
+      npi: string,
+      sc: PhysicianScenario
+    ) => {
+      const safeDatasetId = dsId.slice(0, 120);
+      const safeMode: VolumeMode = VALID_MODES.includes(volMode) ? volMode : 'target';
+      const safeNpi = npi.slice(0, 64);
+      const safeStage: PhysicianScenario['stage'] = VALID_STAGES.includes(sc.stage) ? sc.stage : 'target';
+      const docId = sanitizeDocId(`${uid}_${safeDatasetId}_${safeMode}_${safeNpi}`);
+
+      const createFields = {
+        ownerId: uid,
+        datasetId: safeDatasetId,
+        mode: safeMode,
+        npi: safeNpi,
+      };
+      const mutableFields = {
+        currentUnits: Math.min(100000, Math.max(0, Math.round(Number(sc.current) || 0))),
+        targetUnits: Math.min(100000, Math.max(0, Math.round(Number(sc.target) || 0))),
+        stage: safeStage,
+        notes: String(sc.notes || '').slice(0, 2000),
+      };
+      await upsertDocument('scenarios', docId, createFields, mutableFields);
+    },
+    [upsertDocument]
+  );
+
+  const persistCustomProductDoc = useCallback(
+    async (uid: string, prod: MedTechProduct) => {
+      const safeProdId = prod.id.slice(0, 120);
+      const docId = sanitizeDocId(`${uid}_${safeProdId}`);
+      const createFields = {
+        ownerId: uid,
+        productId: safeProdId,
+      };
+      const mutableFields = {
+        name: (prod.name || 'Custom Product').slice(0, 160),
+        company: (prod.company || 'Custom MedTech').slice(0, 120),
+        category: (prod.category || 'Surgical Robotics & Specialty').slice(0, 100),
+        productJson: JSON.stringify(prod).slice(0, 15900),
+      };
+      await upsertDocument('customProducts', docId, createFields, mutableFields);
+    },
+    [upsertDocument]
+  );
+
+  // Firebase Auth listener + scoped real-time Firestore subscriptions
+  useEffect(() => {
+    let unsubTerritories: (() => void) | null = null;
+    let unsubScenarios: (() => void) | null = null;
+    let unsubProducts: (() => void) | null = null;
+    let initialTerritoryApplied = false;
+
+    const cleanupSnapshots = () => {
+      unsubTerritories?.();
+      unsubScenarios?.();
+      unsubProducts?.();
+      unsubTerritories = null;
+      unsubScenarios = null;
+      unsubProducts = null;
+    };
+
+    const unsubAuth = onAuthStateChanged(auth, nextUser => {
+      cleanupSnapshots();
+      setUser(nextUser);
+      setAuthReady(true);
+
+      if (!nextUser) {
+        knownDocsRef.current.clear();
+        savedSettingsRef.current = {};
+        setSyncState('idle');
+        return;
+      }
+
+      const uid = nextUser.uid;
+      setAuthNotice(null);
+
+      // 1. Subscribe to user's saved territories
+      const qTerr = query(collection(db, 'territories'), where('ownerId', '==', uid));
+      unsubTerritories = onSnapshot(
+        qTerr,
+        snap => {
+          const parsedDatasets: TerritoryDataset[] = [];
+          const nextSettings: Record<string, { quotaUnits: number; asp: number; payerMult: number }> = {};
+
+          snap.forEach(d => {
+            knownDocsRef.current.add(`territories/${d.id}`);
+            const data = d.data();
+            if (typeof data.datasetJson === 'string') {
+              try {
+                const ds = JSON.parse(data.datasetJson) as TerritoryDataset;
+                if (ds && ds.id && Array.isArray(ds.hospitals)) {
+                  parsedDatasets.push(ds);
+                  nextSettings[ds.id] = {
+                    quotaUnits: Number(data.quotaUnits) || 120,
+                    asp: Number(data.asp) || 32000,
+                    payerMult: Number(data.payerMult) || 2.0,
+                  };
+                }
+              } catch {
+                // ignore malformed document
+              }
+            }
+          });
+
+          savedSettingsRef.current = nextSettings;
+
+          if (parsedDatasets.length > 0) {
+            setSavedDatasets(prev => {
+              const mergedMap = new Map<string, TerritoryDataset>();
+              for (const ds of parsedDatasets) mergedMap.set(ds.id, ds);
+              // Keep any newly built local draft not yet saved + always keep default Waco-Valley available
+              for (const ds of prev) {
+                if (!mergedMap.has(ds.id)) mergedMap.set(ds.id, ds);
+              }
+              if (!mergedMap.has(DEFAULT_WACO_VALLEY_DATASET.id)) {
+                mergedMap.set(DEFAULT_WACO_VALLEY_DATASET.id, DEFAULT_WACO_VALLEY_DATASET);
+              }
+              return Array.from(mergedMap.values()).slice(0, 10);
+            });
+
+            if (!initialTerritoryApplied) {
+              initialTerritoryApplied = true;
+              const activeSaved = nextSettings[activeDatasetIdRef.current];
+              if (activeSaved) {
+                setQuotaUnits(activeSaved.quotaUnits);
+                setAsp(activeSaved.asp);
+                setPayerMult(activeSaved.payerMult);
+              }
+            }
+          }
+          setSyncState('saved');
+        },
+        err => {
+          setAuthNotice({ message: 'Unable to load saved territories right now.' });
+          try {
+            handleFirestoreError(err, OperationType.LIST, 'territories');
+          } catch {
+            // logged
+          }
+        }
+      );
+
+      // 2. Subscribe to user's physician scenarios
+      const qScen = query(collection(db, 'scenarios'), where('ownerId', '==', uid));
+      unsubScenarios = onSnapshot(
+        qScen,
+        snap => {
+          const remoteScenarios: Record<string, PhysicianScenario> = {};
+          snap.forEach(d => {
+            knownDocsRef.current.add(`scenarios/${d.id}`);
+            const data = d.data();
+            const key = getScenarioKey(
+              String(data.datasetId || ''),
+              (data.mode as VolumeMode) || 'target',
+              String(data.npi || '')
+            );
+            remoteScenarios[key] = {
+              current: Number(data.currentUnits) || 0,
+              target: Number(data.targetUnits) || 0,
+              stage: (data.stage as PhysicianScenario['stage']) || 'target',
+              notes: String(data.notes || ''),
+            };
+          });
+          setScenarios(remoteScenarios);
+        },
+        err => {
+          try {
+            handleFirestoreError(err, OperationType.LIST, 'scenarios');
+          } catch {
+            // logged
+          }
+        }
+      );
+
+      // 3. Subscribe to user's custom MedTech products
+      const qProd = query(collection(db, 'customProducts'), where('ownerId', '==', uid));
+      unsubProducts = onSnapshot(
+        qProd,
+        snap => {
+          const loaded: MedTechProduct[] = [];
+          snap.forEach(d => {
+            knownDocsRef.current.add(`customProducts/${d.id}`);
+            const data = d.data();
+            if (typeof data.productJson === 'string') {
+              try {
+                const prod = JSON.parse(data.productJson) as MedTechProduct;
+                if (prod && prod.id && prod.name) loaded.push(prod);
+              } catch {
+                // ignore malformed product
+              }
+            }
+          });
+          setCustomProducts(loaded);
+        },
+        err => {
+          try {
+            handleFirestoreError(err, OperationType.LIST, 'customProducts');
+          } catch {
+            // logged
+          }
+        }
+      );
+    });
+
+    return () => {
+      cleanupSnapshots();
+      unsubAuth();
+      for (const timer of scenarioTimersRef.current.values()) clearTimeout(timer);
+      scenarioTimersRef.current.clear();
+      if (settingsTimerRef.current) clearTimeout(settingsTimerRef.current);
+    };
+  }, []);
+
+  const flushLocalDraftToCloud = useCallback(
+    async (signedInUser: User) => {
+      const uid = signedInUser.uid;
+      await persistTerritoryDoc(uid, dataset, activeProduct, quotaUnits, asp, payerMult);
+
+      const writes: Promise<void>[] = [];
+      for (const prod of customProducts) {
+        writes.push(persistCustomProductDoc(uid, prod));
+      }
+      for (const [key, sc] of Object.entries(scenarios)) {
+        const firstColon = key.indexOf(':');
+        const secondColon = key.indexOf(':', firstColon + 1);
+        if (firstColon > 0 && secondColon > firstColon) {
+          const dsId = key.slice(0, firstColon);
+          const scMode = key.slice(firstColon + 1, secondColon) as VolumeMode;
+          const npi = key.slice(secondColon + 1);
+          writes.push(persistScenarioDoc(uid, dsId, scMode, npi, sc));
+        }
+      }
+      await Promise.all(writes);
+    },
+    [
+      dataset,
+      activeProduct,
+      quotaUnits,
+      asp,
+      payerMult,
+      customProducts,
+      scenarios,
+      persistTerritoryDoc,
+      persistCustomProductDoc,
+      persistScenarioDoc,
+    ]
+  );
+
+  const handleSignIn = useCallback(
+    async (saveAfterSignIn = true): Promise<User | null> => {
+      if (auth.currentUser) return auth.currentUser;
+      setSigningIn(true);
+      setAuthNotice(null);
+      try {
+        const result = await signInWithGoogle();
+        if (result.user) {
+          if (saveAfterSignIn && hasUnsavedDraft) {
+            await flushLocalDraftToCloud(result.user);
+          }
+          return result.user;
+        }
+        if (result.needsStandaloneTab && result.standaloneUrl) {
+          setAuthNotice({
+            message: result.errorMessage || 'Open TerritoryIQ in a full browser tab to sign in with Google.',
+            standaloneUrl: result.standaloneUrl,
+          });
+        } else if (result.errorMessage) {
+          setAuthNotice({ message: result.errorMessage });
+        }
+        return null;
+      } finally {
+        setSigningIn(false);
+      }
+    },
+    [hasUnsavedDraft, flushLocalDraftToCloud]
+  );
+
+  const handleSignOut = async () => {
+    await signOutUser();
+    setCustomProducts([]);
+    setSavedDatasets([DEFAULT_WACO_VALLEY_DATASET]);
+    setActiveDatasetId(DEFAULT_WACO_VALLEY_DATASET.id);
+    setScenarios({});
+    setQuotaUnits(120);
+    setAsp(32000);
+    setPayerMult(2.0);
+    setSelectedCcn(DEFAULT_WACO_VALLEY_DATASET.hospitals[0].ccn);
+    setHasUnsavedDraft(false);
+    setSyncState('idle');
+  };
+
+  const handleSavePlanClick = async () => {
+    const activeUser = auth.currentUser || (await handleSignIn(false));
+    if (!activeUser) return;
+    await flushLocalDraftToCloud(activeUser);
+  };
+
+  // Debounced sync of quota/ASP/payerMult changes when signed in
+  const scheduleSettingsSync = useCallback(
+    (nextQuota: number, nextAsp: number, nextPayer: number) => {
+      if (!auth.currentUser) {
+        setHasUnsavedDraft(true);
+        return;
+      }
+      const uid = auth.currentUser.uid;
+      if (settingsTimerRef.current) clearTimeout(settingsTimerRef.current);
+      settingsTimerRef.current = setTimeout(() => {
+        void persistTerritoryDoc(uid, dataset, activeProduct, nextQuota, nextAsp, nextPayer);
+      }, 500);
+    },
+    [dataset, activeProduct, persistTerritoryDoc]
+  );
+
+  const handleQuotaUnitsChange = (val: number) => {
+    setQuotaUnits(val);
+    scheduleSettingsSync(val, asp, payerMult);
+  };
+
+  const handleAspChange = (val: number) => {
+    setAsp(val);
+    scheduleSettingsSync(quotaUnits, val, payerMult);
+  };
+
+  const handlePayerMultChange = (val: number) => {
+    setPayerMult(val);
+    scheduleSettingsSync(quotaUnits, asp, val);
+  };
 
   // Aggregate territory KPIs
   const totals = useMemo(() => {
@@ -131,22 +567,42 @@ export default function HomePage() {
 
   const handleUpdateScenario = useCallback(
     (npi: string, patch: Partial<PhysicianScenario>) => {
-      setScenarios(prev => {
-        const key = getScenarioKey(dataset.id, mode, npi);
-        const phys = dataset.hospitals.flatMap(h => h.physicians).find(p => p.npi === npi);
-        const def = phys ? getDefaultCurrentUnits(phys, activeProduct, mode, payerMult) : 0;
-        const existing = prev[key] || { current: def, target: def, stage: def > 0 ? 'evaluating' : 'target', notes: '' };
-        return {
-          ...prev,
-          [key]: { ...existing, ...patch },
-        };
-      });
+      const key = getScenarioKey(dataset.id, mode, npi);
+      const phys = dataset.hospitals.flatMap(h => h.physicians).find(p => p.npi === npi);
+      const def = phys ? getDefaultCurrentUnits(phys, activeProduct, mode, payerMult) : 0;
+      const existing = scenariosRef.current[key] || {
+        current: def,
+        target: def,
+        stage: def > 0 ? 'evaluating' : 'target',
+        notes: '',
+      };
+      const nextScenario: PhysicianScenario = { ...existing, ...patch };
+      scenariosRef.current = { ...scenariosRef.current, [key]: nextScenario };
+
+      setScenarios(prev => ({
+        ...prev,
+        [key]: nextScenario,
+      }));
+
+      const currentUser = auth.currentUser;
+      if (!currentUser) {
+        setHasUnsavedDraft(true);
+        return;
+      }
+
+      const prevTimer = scenarioTimersRef.current.get(key);
+      if (prevTimer) clearTimeout(prevTimer);
+      const timer = setTimeout(() => {
+        scenarioTimersRef.current.delete(key);
+        void persistScenarioDoc(currentUser.uid, dataset.id, mode, npi, nextScenario);
+      }, 350);
+      scenarioTimersRef.current.set(key, timer);
     },
-    [dataset, activeProduct, mode, payerMult]
+    [dataset, activeProduct, mode, payerMult, persistScenarioDoc]
   );
 
   const handleAddPhysician = useCallback(
-    (ccn: string, name: string, annualEst: number, specialty: string) => {
+    async (ccn: string, name: string, annualEst: number, specialty: string) => {
       const primaryCode = activeProduct.cptCodes[0]?.code || 'CUSTOM';
       const formattedName = name.startsWith('Dr.') ? name : `Dr. ${name}`;
       const newPhys = {
@@ -163,20 +619,23 @@ export default function HomePage() {
         isCustom: true,
       };
 
-      setSavedDatasets(prev =>
-        prev.map(d =>
-          d.id !== dataset.id
-            ? d
-            : {
-                ...d,
-                hospitals: d.hospitals.map(h =>
-                  h.ccn !== ccn ? h : { ...h, physicians: [newPhys, ...h.physicians] }
-                ),
-              }
-        )
-      );
+      const updatedDataset: TerritoryDataset = {
+        ...dataset,
+        hospitals: dataset.hospitals.map(h =>
+          h.ccn !== ccn ? h : { ...h, physicians: [newPhys, ...h.physicians] }
+        ),
+      };
+
+      setSavedDatasets(prev => prev.map(d => (d.id !== dataset.id ? d : updatedDataset)));
+
+      const currentUser = auth.currentUser;
+      if (currentUser) {
+        await persistTerritoryDoc(currentUser.uid, updatedDataset, activeProduct, quotaUnits, asp, payerMult);
+      } else {
+        setHasUnsavedDraft(true);
+      }
     },
-    [dataset.id, dataset.hospitals, activeProduct.cptCodes]
+    [dataset, activeProduct, quotaUnits, asp, payerMult, persistTerritoryDoc]
   );
 
   const handleAutoBuildQuota = () => {
@@ -201,27 +660,88 @@ export default function HomePage() {
     candidates.sort((a, b) => Number(b.isActive) - Number(a.isActive) || b.upside - a.upside);
 
     const updates: Record<string, PhysicianScenario> = {};
+    const changedPairs: Array<{ npi: string; sc: PhysicianScenario }> = [];
     for (const c of candidates) {
       if (needed <= 0) break;
       const add = Math.min(c.upside, needed);
       const key = getScenarioKey(dataset.id, mode, c.npi);
-      updates[key] = { ...c.baseSc, target: c.baseSc.target + add };
+      const nextSc: PhysicianScenario = { ...c.baseSc, target: c.baseSc.target + add };
+      updates[key] = nextSc;
+      changedPairs.push({ npi: c.npi, sc: nextSc });
       needed -= add;
     }
 
     setScenarios(prev => ({ ...prev, ...updates }));
     setActiveTab('ranker');
+
+    const currentUser = auth.currentUser;
+    if (currentUser) {
+      for (const item of changedPairs) {
+        void persistScenarioDoc(currentUser.uid, dataset.id, mode, item.npi, item.sc);
+      }
+    } else if (changedPairs.length > 0) {
+      setHasUnsavedDraft(true);
+    }
   };
 
-  const handleResetScenario = () => {
-    setScenarios(prev => {
-      const next: Record<string, PhysicianScenario> = {};
-      const prefix = `${dataset.id}:${mode}:`;
-      for (const [k, v] of Object.entries(prev)) {
-        if (!k.startsWith(prefix)) next[k] = v;
+  const handleResetScenario = async () => {
+    const prefix = `${dataset.id}:${mode}:`;
+    const npisToDelete: string[] = [];
+    for (const [timerKey, timer] of scenarioTimersRef.current.entries()) {
+      if (timerKey.startsWith(prefix)) {
+        clearTimeout(timer);
+        scenarioTimersRef.current.delete(timerKey);
       }
-      return next;
-    });
+    }
+    for (const key of Object.keys(scenariosRef.current)) {
+      if (key.startsWith(prefix)) {
+        npisToDelete.push(key.slice(prefix.length));
+      }
+    }
+
+    const remaining: Record<string, PhysicianScenario> = {};
+    for (const [k, v] of Object.entries(scenariosRef.current)) {
+      if (!k.startsWith(prefix)) remaining[k] = v;
+    }
+    scenariosRef.current = remaining;
+    setScenarios(remaining);
+
+    const currentUser = auth.currentUser;
+    if (currentUser && npisToDelete.length > 0) {
+      const existingDocIds = npisToDelete
+        .map(npi => sanitizeDocId(`${currentUser.uid}_${dataset.id.slice(0, 120)}_${mode}_${npi.slice(0, 64)}`))
+        .filter(docId => knownDocsRef.current.has(`scenarios/${docId}`));
+
+      if (existingDocIds.length === 0) return;
+
+      setSyncState('saving');
+      await Promise.all(
+        existingDocIds.map(async docId => {
+          const cacheKey = `scenarios/${docId}`;
+          try {
+            await deleteDoc(doc(db, 'scenarios', docId));
+            knownDocsRef.current.delete(cacheKey);
+          } catch (err) {
+            try {
+              handleFirestoreError(err, OperationType.DELETE, cacheKey);
+            } catch {
+              // logged
+            }
+          }
+        })
+      );
+      setSyncState('saved');
+    }
+  };
+
+  const handleAddCustomProduct = async (prod: MedTechProduct) => {
+    setCustomProducts(prev => [prod, ...prev.filter(p => p.id !== prod.id)]);
+    const currentUser = auth.currentUser;
+    if (currentUser) {
+      await persistCustomProductDoc(currentUser.uid, prod);
+    } else {
+      setHasUnsavedDraft(true);
+    }
   };
 
   const handleBuildTerritory = async (product: MedTechProduct, geographyQuery: string) => {
@@ -272,7 +792,7 @@ export default function HomePage() {
         return;
       }
 
-      setSavedDatasets(prev => [built, ...prev.filter(x => x.id !== built.id)].slice(0, 8));
+      setSavedDatasets(prev => [built, ...prev.filter(x => x.id !== built.id)].slice(0, 10));
       setActiveDatasetId(built.id);
       setQuotaUnits(product.defaultQuotaUnits);
       setAsp(product.defaultAsp);
@@ -281,6 +801,20 @@ export default function HomePage() {
       setSelectedCcn(built.hospitals[0].ccn);
       setActiveTab('hospital');
       setRepoOpen(false);
+
+      const currentUser = auth.currentUser;
+      if (currentUser) {
+        await persistTerritoryDoc(
+          currentUser.uid,
+          built,
+          product,
+          product.defaultQuotaUnits,
+          product.defaultAsp,
+          product.defaultPayerMult
+        );
+      } else {
+        setHasUnsavedDraft(true);
+      }
     } catch (e) {
       setBuildError(`Failed to pull CMS data (${e instanceof Error ? e.message : 'network error'}). Please retry.`);
     } finally {
@@ -328,11 +862,18 @@ export default function HomePage() {
                   const next = savedDatasets.find(d => d.id === e.target.value);
                   if (next) {
                     setActiveDatasetId(next.id);
-                    const p = findProductById(next.productId, customProducts);
-                    if (p) {
-                      setQuotaUnits(p.defaultQuotaUnits);
-                      setAsp(p.defaultAsp);
-                      setPayerMult(p.defaultPayerMult);
+                    const saved = savedSettingsRef.current[next.id];
+                    if (saved) {
+                      setQuotaUnits(saved.quotaUnits);
+                      setAsp(saved.asp);
+                      setPayerMult(saved.payerMult);
+                    } else {
+                      const p = findProductById(next.productId, customProducts);
+                      if (p) {
+                        setQuotaUnits(p.defaultQuotaUnits);
+                        setAsp(p.defaultAsp);
+                        setPayerMult(p.defaultPayerMult);
+                      }
                     }
                     if (next.hospitals[0]) setSelectedCcn(next.hospitals[0].ccn);
                   }
@@ -374,11 +915,92 @@ export default function HomePage() {
               onClick={handleAutoBuildQuota}
             >
               <Sparkles size={14} />
-              Auto-Build Path to 100%
+              Auto-Build 100%
             </button>
+
+            {/* Google Sign-In / Signed-In Cloud Sync Pill */}
+            {authReady && !user && (
+              <button
+                type="button"
+                id="btn-google-signin"
+                className="btn-secondary"
+                disabled={signingIn}
+                onClick={handleSavePlanClick}
+                title="Sign in with Google to save your territories, scenarios, and notes"
+              >
+                <LogIn size={14} />
+                {signingIn ? 'Signing in…' : hasUnsavedDraft ? 'Save Plan' : 'Sign In'}
+              </button>
+            )}
+
+            {authReady && user && (
+              <div className="user-pill" title={`Synced as ${user.email || user.displayName || 'User'}`}>
+                {user.photoURL ? (
+                  // eslint-disable-next-line @next/next/no-img-element
+                  <img
+                    src={user.photoURL}
+                    alt={user.displayName || 'Profile'}
+                    className="user-avatar"
+                    referrerPolicy="no-referrer"
+                  />
+                ) : (
+                  <span className="user-avatar" aria-hidden="true">
+                    {(user.displayName || user.email || 'U').charAt(0).toUpperCase()}
+                  </span>
+                )}
+                <span className="user-name">{user.displayName?.split(' ')[0] || 'Account'}</span>
+                <span
+                  className={`sync-dot ${syncState === 'saving' ? 'saving' : ''}`}
+                  title={syncState === 'saving' ? 'Saving changes…' : 'Saved'}
+                />
+                {syncState === 'saved' ? (
+                  <Check size={12} color="var(--accent-green)" aria-label="Saved" />
+                ) : (
+                  <Cloud size={12} color="var(--text-tertiary)" aria-label="Cloud Sync" />
+                )}
+                <button
+                  type="button"
+                  className="signout-btn"
+                  onClick={handleSignOut}
+                  title="Sign out"
+                  aria-label="Sign out"
+                >
+                  <LogOut size={13} />
+                </button>
+              </div>
+            )}
           </div>
         </div>
       </header>
+
+      {/* Embedded Webview / Auth Notice Banner */}
+      {authNotice && (
+        <div className="auth-banner" role="status">
+          <span>{authNotice.message}</span>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+            {authNotice.standaloneUrl && (
+              <a
+                href={authNotice.standaloneUrl}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="btn-primary"
+                style={{ textDecoration: 'none', padding: '6px 12px', fontSize: 12 }}
+              >
+                <ExternalLink size={13} />
+                Open in Browser to Sign In
+              </a>
+            )}
+            <button
+              type="button"
+              className="btn-chip"
+              onClick={() => setAuthNotice(null)}
+              aria-label="Dismiss notice"
+            >
+              <X size={13} />
+            </button>
+          </div>
+        </div>
+      )}
 
       {/* Workspace */}
       <main className="workspace">
@@ -393,14 +1015,14 @@ export default function HomePage() {
           payerMult={payerMult}
           cadence={cadence}
           mode={mode}
-          onQuotaUnitsChange={setQuotaUnits}
-          onAspChange={setAsp}
-          onPayerMultChange={setPayerMult}
+          onQuotaUnitsChange={handleQuotaUnitsChange}
+          onAspChange={handleAspChange}
+          onPayerMultChange={handlePayerMultChange}
           onCadenceChange={setCadence}
           onModeChange={setMode}
         />
 
-        {/* Spatial Split: Real MapLibre Vector Map + Apple Inspector Sheet */}
+        {/* Spatial Split: Interactive Map + Apple Inspector Sheet */}
         <div className="spatial-grid">
           <TerritoryMap
             dataset={dataset}
@@ -447,7 +1069,9 @@ export default function HomePage() {
           <span>{dataset.sourceNote}</span>
           <span>
             {dataset.yoySummary ? `${dataset.yoySummary} · ` : ''}
-            All slider edits, stages, custom doctors &amp; notes save automatically in your browser.
+            {user
+              ? 'Your territories, What-If sliders, custom doctors & field notes sync automatically across devices.'
+              : 'Sign in with Google to save and sync your territories, quota scenarios, and field notes.'}
           </span>
         </footer>
       </main>
@@ -461,7 +1085,7 @@ export default function HomePage() {
         currentTerritoryLabel={dataset.territoryLabel}
         isBuilding={isBuilding}
         buildError={buildError}
-        onAddCustomProduct={prod => setCustomProducts(prev => [prod, ...prev])}
+        onAddCustomProduct={handleAddCustomProduct}
         onBuildTerritory={handleBuildTerritory}
       />
     </div>

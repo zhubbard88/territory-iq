@@ -5,10 +5,11 @@
   "scripts": {
     "dev": "next dev",
     "build": "next build",
-    "start": "next start",
+    "start": "node start.mjs",
     "lint": "eslint"
   },
   "dependencies": {
+    "firebase": "^13.5.1",
     "lucide-react": "^1.98.0",
     "maplibre-gl": "^6.23.1",
     "next": "16.5.3",

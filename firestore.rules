@@ -1,0 +1,195 @@
+rules_version = '2';
+
+// Assumed Data Model:
+// 1. Collection `territories` (ID: `{ownerId}_{datasetId}`):
+//    - ownerId: string (required, immutable, == request.auth.uid, size 1..128)
+//    - datasetId: string (required, immutable, size 1..120)
+//    - territoryLabel: string (required, size 1..140)
+//    - productId: string (required, size 1..120)
+//    - productName: string (required, size 1..160)
+//    - company: string (required, size 1..120)
+//    - category: string (required, size 1..100)
+//    - stateCode: string (required, size 2..4)
+//    - quotaUnits: number (required, 1..1000000)
+//    - asp: number (required, 1..10000000)
+//    - payerMult: number (required, 1.0..5.0)
+//    - datasetJson: string (required, size 2..250000)
+//    - createdAt: timestamp (required, immutable)
+//    - updatedAt: timestamp (required)
+//
+// 2. Collection `scenarios` (ID: `{ownerId}_{datasetId}_{mode}_{npi}`):
+//    - ownerId: string (required, immutable, == request.auth.uid, size 1..128)
+//    - datasetId: string (required, immutable, size 1..120)
+//    - mode: string (required, immutable, enum: 'target' | 'adjacent' | 'all')
+//    - npi: string (required, immutable, size 1..64)
+//    - currentUnits: number (required, 0..100000)
+//    - targetUnits: number (required, 0..100000)
+//    - stage: string (required, enum: 'target' | 'evaluating' | 'converting' | 'champion')
+//    - notes: string (required, size 0..2000)
+//    - createdAt: timestamp (required, immutable)
+//    - updatedAt: timestamp (required)
+//
+// 3. Collection `customProducts` (ID: `{ownerId}_{productId}`):
+//    - ownerId: string (required, immutable, == request.auth.uid, size 1..128)
+//    - productId: string (required, immutable, size 1..120)
+//    - name: string (required, size 1..160)
+//    - company: string (required, size 1..120)
+//    - category: string (required, size 1..100)
+//    - productJson: string (required, size 2..16000)
+//    - createdAt: timestamp (required, immutable)
+//    - updatedAt: timestamp (required)
+//
+// Access Matrix:
+// - `territories`: get/list/delete -> owner only (`resource.data.ownerId == request.auth.uid`);
+//   create -> authenticated owner (`request.resource.data.ownerId == request.auth.uid` + `isValidTerritory`);
+//   update -> owner only (`isValidTerritory` + immutable `ownerId`, `datasetId`, `createdAt`).
+// - `scenarios`: get/list/delete -> owner only (`resource.data.ownerId == request.auth.uid`);
+//   create -> authenticated owner (`request.resource.data.ownerId == request.auth.uid` + `isValidScenario`);
+//   update -> owner only (`isValidScenario` + immutable `ownerId`, `datasetId`, `mode`, `npi`, `createdAt`).
+// - `customProducts`: get/list/delete -> owner only (`resource.data.ownerId == request.auth.uid`);
+//   create -> authenticated owner (`request.resource.data.ownerId == request.auth.uid` + `isValidCustomProduct`);
+//   update -> owner only (`isValidCustomProduct` + immutable `ownerId`, `productId`, `createdAt`).
+// - All other paths: default deny.
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    function isAuthenticated() {
+      return request.auth != null;
+    }
+
+    function isDocOwner() {
+      return isAuthenticated() && resource != null && resource.data.ownerId == request.auth.uid;
+    }
+
+    function isRequestOwner() {
+      return isAuthenticated() && request.resource.data.ownerId == request.auth.uid;
+    }
+
+    function hasOwnerDocPrefix(docId) {
+      return isAuthenticated()
+        && docId.size() > request.auth.uid.size() + 1
+        && docId[0:request.auth.uid.size() + 1] == request.auth.uid + '_';
+    }
+
+    function areImmutableFieldsUnchanged(fields) {
+      return !request.resource.data.diff(resource.data).affectedKeys().hasAny(fields);
+    }
+
+    function isNonEmptyString(val, maxLen) {
+      return val is string && val.size() >= 1 && val.size() <= maxLen;
+    }
+
+    function isValidTerritory(data) {
+      return data.keys().hasAll([
+          'ownerId', 'datasetId', 'territoryLabel', 'productId', 'productName',
+          'company', 'category', 'stateCode', 'quotaUnits', 'asp', 'payerMult',
+          'datasetJson', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerId', 'datasetId', 'territoryLabel', 'productId', 'productName',
+          'company', 'category', 'stateCode', 'quotaUnits', 'asp', 'payerMult',
+          'datasetJson', 'createdAt', 'updatedAt'
+        ])
+        && isNonEmptyString(data.ownerId, 128)
+        && isNonEmptyString(data.datasetId, 120)
+        && isNonEmptyString(data.territoryLabel, 140)
+        && isNonEmptyString(data.productId, 120)
+        && isNonEmptyString(data.productName, 160)
+        && isNonEmptyString(data.company, 120)
+        && isNonEmptyString(data.category, 100)
+        && data.stateCode is string && data.stateCode.size() >= 2 && data.stateCode.size() <= 4
+        && data.quotaUnits is number && data.quotaUnits >= 1 && data.quotaUnits <= 1000000
+        && data.asp is number && data.asp >= 1 && data.asp <= 10000000
+        && data.payerMult is number && data.payerMult >= 1.0 && data.payerMult <= 5.0
+        && data.datasetJson is string && data.datasetJson.size() >= 2 && data.datasetJson.size() <= 250000
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidScenario(data) {
+      return data.keys().hasAll([
+          'ownerId', 'datasetId', 'mode', 'npi', 'currentUnits',
+          'targetUnits', 'stage', 'notes', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerId', 'datasetId', 'mode', 'npi', 'currentUnits',
+          'targetUnits', 'stage', 'notes', 'createdAt', 'updatedAt'
+        ])
+        && isNonEmptyString(data.ownerId, 128)
+        && isNonEmptyString(data.datasetId, 120)
+        && data.mode in ['target', 'adjacent', 'all']
+        && isNonEmptyString(data.npi, 64)
+        && data.currentUnits is number && data.currentUnits >= 0 && data.currentUnits <= 100000
+        && data.targetUnits is number && data.targetUnits >= 0 && data.targetUnits <= 100000
+        && data.stage in ['target', 'evaluating', 'converting', 'champion']
+        && data.notes is string && data.notes.size() <= 2000
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidCustomProduct(data) {
+      return data.keys().hasAll([
+          'ownerId', 'productId', 'name', 'company', 'category',
+          'productJson', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerId', 'productId', 'name', 'company', 'category',
+          'productJson', 'createdAt', 'updatedAt'
+        ])
+        && isNonEmptyString(data.ownerId, 128)
+        && isNonEmptyString(data.productId, 120)
+        && isNonEmptyString(data.name, 160)
+        && isNonEmptyString(data.company, 120)
+        && isNonEmptyString(data.category, 100)
+        && data.productJson is string && data.productJson.size() >= 2 && data.productJson.size() <= 16000
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    match /territories/{territoryDocId} {
+      allow get, list: if isDocOwner();
+      allow create: if isRequestOwner()
+        && hasOwnerDocPrefix(territoryDocId)
+        && isValidTerritory(request.resource.data)
+        && request.resource.data.createdAt == request.time
+        && request.resource.data.updatedAt == request.time;
+      allow update: if isDocOwner()
+        && isValidTerritory(request.resource.data)
+        && areImmutableFieldsUnchanged(['ownerId', 'datasetId', 'createdAt'])
+        && request.resource.data.updatedAt == request.time;
+      allow delete: if isDocOwner();
+    }
+
+    match /scenarios/{scenarioDocId} {
+      allow get, list: if isDocOwner();
+      allow create: if isRequestOwner()
+        && hasOwnerDocPrefix(scenarioDocId)
+        && isValidScenario(request.resource.data)
+        && request.resource.data.createdAt == request.time
+        && request.resource.data.updatedAt == request.time;
+      allow update: if isDocOwner()
+        && isValidScenario(request.resource.data)
+        && areImmutableFieldsUnchanged(['ownerId', 'datasetId', 'mode', 'npi', 'createdAt'])
+        && request.resource.data.updatedAt == request.time;
+      allow delete: if isDocOwner();
+    }
+
+    match /customProducts/{productDocId} {
+      allow get, list: if isDocOwner();
+      allow create: if isRequestOwner()
+        && hasOwnerDocPrefix(productDocId)
+        && isValidCustomProduct(request.resource.data)
+        && request.resource.data.createdAt == request.time
+        && request.resource.data.updatedAt == request.time;
+      allow update: if isDocOwner()
+        && isValidCustomProduct(request.resource.data)
+        && areImmutableFieldsUnchanged(['ownerId', 'productId', 'createdAt'])
+        && request.resource.data.updatedAt == request.time;
+      allow delete: if isDocOwner();
+    }
+
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}

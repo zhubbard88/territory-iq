@@ -1,0 +1,232 @@
+{
+  "entities": {
+    "TerritoryPlan": {
+      "title": "Territory Plan",
+      "description": "A saved MedTech territory map dataset with quota and pricing settings owned by a signed-in user.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "description": "Firebase Auth UID of the owning user (immutable).",
+          "maxLength": 128
+        },
+        "datasetId": {
+          "type": "string",
+          "description": "Unique identifier for the territory dataset.",
+          "maxLength": 120
+        },
+        "territoryLabel": {
+          "type": "string",
+          "description": "Human-readable geography label.",
+          "maxLength": 140
+        },
+        "productId": {
+          "type": "string",
+          "description": "Selected MedTech product identifier.",
+          "maxLength": 120
+        },
+        "productName": {
+          "type": "string",
+          "description": "Selected MedTech product display name.",
+          "maxLength": 160
+        },
+        "company": {
+          "type": "string",
+          "description": "Manufacturer name.",
+          "maxLength": 120
+        },
+        "category": {
+          "type": "string",
+          "description": "Clinical category.",
+          "maxLength": 100
+        },
+        "stateCode": {
+          "type": "string",
+          "description": "2-letter US state code.",
+          "maxLength": 4
+        },
+        "quotaUnits": {
+          "type": "number",
+          "description": "Annual unit quota target."
+        },
+        "asp": {
+          "type": "number",
+          "description": "Average selling price per unit in USD."
+        },
+        "payerMult": {
+          "type": "number",
+          "description": "Medicare FFS to All-Payer multiplier."
+        },
+        "datasetJson": {
+          "type": "string",
+          "description": "Serialized hospital and physician territory dataset JSON.",
+          "maxLength": 250000
+        },
+        "createdAt": {
+          "type": "string",
+          "description": "Creation timestamp (Firestore Timestamp).",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "description": "Last update timestamp (Firestore Timestamp).",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "ownerId",
+        "datasetId",
+        "territoryLabel",
+        "productId",
+        "productName",
+        "company",
+        "category",
+        "stateCode",
+        "quotaUnits",
+        "asp",
+        "payerMult",
+        "datasetJson",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "PhysicianScenario": {
+      "title": "Physician Quota Scenario",
+      "description": "User-entered current run-rate, What-If target, sales stage, and field notes for a physician.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "description": "Firebase Auth UID of the owning user (immutable).",
+          "maxLength": 128
+        },
+        "datasetId": {
+          "type": "string",
+          "description": "Territory dataset ID this scenario belongs to.",
+          "maxLength": 120
+        },
+        "mode": {
+          "type": "string",
+          "description": "Volume scope mode.",
+          "enum": ["target", "adjacent", "all"]
+        },
+        "npi": {
+          "type": "string",
+          "description": "Physician NPI or custom physician ID.",
+          "maxLength": 64
+        },
+        "currentUnits": {
+          "type": "number",
+          "description": "Current annual run-rate units."
+        },
+        "targetUnits": {
+          "type": "number",
+          "description": "Simulated What-If annual target units."
+        },
+        "stage": {
+          "type": "string",
+          "description": "Account conversion stage.",
+          "enum": ["target", "evaluating", "converting", "champion"]
+        },
+        "notes": {
+          "type": "string",
+          "description": "Rep field notes for this physician.",
+          "maxLength": 2000
+        },
+        "createdAt": {
+          "type": "string",
+          "description": "Creation timestamp (Firestore Timestamp).",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "description": "Last update timestamp (Firestore Timestamp).",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "ownerId",
+        "datasetId",
+        "mode",
+        "npi",
+        "currentUnits",
+        "targetUnits",
+        "stage",
+        "notes",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "CustomProduct": {
+      "title": "Custom MedTech Product",
+      "description": "AI-resolved or user-added MedTech product profile with CPT/DRG mapping.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "description": "Firebase Auth UID of the owning user (immutable).",
+          "maxLength": 128
+        },
+        "productId": {
+          "type": "string",
+          "description": "Unique product slug ID.",
+          "maxLength": 120
+        },
+        "name": {
+          "type": "string",
+          "description": "Product name.",
+          "maxLength": 160
+        },
+        "company": {
+          "type": "string",
+          "description": "Manufacturer name.",
+          "maxLength": 120
+        },
+        "category": {
+          "type": "string",
+          "description": "Clinical category.",
+          "maxLength": 100
+        },
+        "productJson": {
+          "type": "string",
+          "description": "Serialized full MedTechProduct JSON.",
+          "maxLength": 16000
+        },
+        "createdAt": {
+          "type": "string",
+          "description": "Creation timestamp (Firestore Timestamp).",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "description": "Last update timestamp (Firestore Timestamp).",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "ownerId",
+        "productId",
+        "name",
+        "company",
+        "category",
+        "productJson",
+        "createdAt",
+        "updatedAt"
+      ]
+    }
+  },
+  "firestore": {
+    "/territories/{territoryDocId}": {
+      "schema": "TerritoryPlan",
+      "description": "Saved user territory maps, custom field-intel physicians, and quota settings."
+    },
+    "/scenarios/{scenarioDocId}": {
+      "schema": "PhysicianScenario",
+      "description": "Per-physician current vs. What-If targets, sales stages, and field notes."
+    },
+    "/customProducts/{productDocId}": {
+      "schema": "CustomProduct",
+      "description": "User-added AI-resolved custom MedTech products."
+    }
+  }
+}
