@@ -1,8 +1,9 @@
 'use client';
 
 import React, { useMemo, useState } from 'react';
-import { ArrowUpRight, Plus, Search, StickyNote } from 'lucide-react';
+import { ArrowUpRight, FileText, Plus, Search, StickyNote } from 'lucide-react';
 import {
+  AccountNote,
   MedTechProduct,
   PhysicianScenario,
   SalesStage,
@@ -21,6 +22,7 @@ import {
   getPhysTamAnnual,
   getScenarioKey,
 } from '@/lib/territoryMath';
+import AccountNotesPanel from '@/components/AccountNotesPanel';
 
 type InspectorTab = 'hospital' | 'ranker' | 'centers';
 
@@ -40,12 +42,16 @@ interface AccountInspectorProps {
   asp: number;
   payerMult: number;
   scenarios: Record<string, PhysicianScenario>;
+  accountNotes: AccountNote[];
   selectedCcn: string;
   activeTab: InspectorTab;
   onTabChange: (tab: InspectorTab) => void;
   onSelectHospital: (ccn: string, fly?: boolean) => void;
   onUpdateScenario: (npi: string, patch: Partial<PhysicianScenario>) => void;
   onAddPhysician: (ccn: string, name: string, annualEst: number, specialty: string) => void;
+  onSaveAccountNote: (note: AccountNote) => Promise<void> | void;
+  onToggleNoteActionItem: (noteId: string, actionIndex: number) => void;
+  onDeleteAccountNote: (noteId: string) => void;
 }
 
 export default function AccountInspector({
@@ -57,12 +63,16 @@ export default function AccountInspector({
   asp,
   payerMult,
   scenarios,
+  accountNotes,
   selectedCcn,
   activeTab,
   onTabChange,
   onSelectHospital,
   onUpdateScenario,
   onAddPhysician,
+  onSaveAccountNote,
+  onToggleNoteActionItem,
+  onDeleteAccountNote,
 }: AccountInspectorProps) {
   const [centerSearch, setCenterSearch] = useState('');
   const [showAddForm, setShowAddForm] = useState(false);
@@ -219,6 +229,23 @@ export default function AccountInspector({
                   </div>
                 </div>
               </div>
+
+              {/* Account-Level Notes & Voice Recorder */}
+              <AccountNotesPanel
+                hospital={selectedHospital}
+                product={product}
+                notes={accountNotes.filter(
+                  n => n.ccn === selectedHospital.ccn && (!n.datasetId || n.datasetId === dataset.id)
+                )}
+                onSaveNote={note =>
+                  onSaveAccountNote({
+                    ...note,
+                    datasetId: dataset.id,
+                  })
+                }
+                onToggleActionItem={onToggleNoteActionItem}
+                onDeleteNote={onDeleteAccountNote}
+              />
 
               {selectedHospital.physicians.length === 0 ? (
                 <div className="phys-card" style={{ color: 'var(--text-secondary)', fontSize: 12.5, lineHeight: 1.5 }}>
@@ -580,6 +607,9 @@ export default function AccountInspector({
               <tbody>
                 {allCenters.map(({ hospital, stats }) => {
                   const share = stats.tam > 0 ? Math.round((stats.simulated / stats.tam) * 100) : 0;
+                  const hospNoteCount = accountNotes.filter(
+                    n => n.ccn === hospital.ccn && (!n.datasetId || n.datasetId === dataset.id)
+                  ).length;
                   return (
                     <tr
                       key={hospital.ccn}
@@ -590,7 +620,15 @@ export default function AccountInspector({
                       }}
                     >
                       <td>
-                        <div style={{ fontWeight: 600, color: 'var(--text-primary)' }}>{hospital.name}</div>
+                        <div style={{ fontWeight: 600, color: 'var(--text-primary)', display: 'flex', alignItems: 'center', gap: 6 }}>
+                          <span>{hospital.name}</span>
+                          {hospNoteCount > 0 && (
+                            <span className="badge-pill own" style={{ padding: '1px 6px', fontSize: 10 }}>
+                              <FileText size={9} />
+                              {hospNoteCount}
+                            </span>
+                          )}
+                        </div>
                         <div style={{ fontSize: 11.5, color: 'var(--text-secondary)' }}>
                           {hospital.city}, {hospital.state} · {hospital.physicians.length} docs
                         </div>

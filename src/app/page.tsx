@@ -12,6 +12,7 @@ import {
   RotateCcw,
   SlidersHorizontal,
   Sparkles,
+  Users,
   X,
 } from 'lucide-react';
 import { onAuthStateChanged, User } from 'firebase/auth';
@@ -27,14 +28,20 @@ import {
   where,
 } from 'firebase/firestore';
 import {
+  AccountNote,
+  AppRoleView,
   MedTechProduct,
+  OrganizedNotePayload,
   PhysicianScenario,
+  RepPacingStatus,
+  TeamRep,
   TerritoryDataset,
   VolumeCadence,
   VolumeMode,
 } from '@/lib/types';
 import { findProductById, PRODUCT_REPOSITORY } from '@/lib/productRepository';
 import { DEFAULT_WACO_VALLEY_DATASET } from '@/lib/defaultWacoValley';
+import { DEFAULT_TEAM_REPS } from '@/lib/defaultTeamReps';
 import {
   computeHospitalStats,
   getDefaultCurrentUnits,
@@ -55,14 +62,15 @@ import TerritoryMap from '@/components/TerritoryMap';
 import QuotaCommandBar from '@/components/QuotaCommandBar';
 import AccountInspector from '@/components/AccountInspector';
 import ProductRepositoryModal from '@/components/ProductRepositoryModal';
+import LeadershipDashboard from '@/components/LeadershipDashboard';
 
 const VALID_MODES: VolumeMode[] = ['target', 'adjacent', 'all'];
 const VALID_STAGES: PhysicianScenario['stage'][] = ['target', 'evaluating', 'converting', 'champion'];
+const VALID_REP_STATUSES: RepPacingStatus[] = ['overachieving', 'on_track', 'watch', 'at_risk'];
 
 function serializeTerritorySafe(ds: TerritoryDataset): string {
   const full = JSON.stringify(ds);
   if (full.length <= 245000) return full;
-  // Trim trailing lowest-priority hospitals only if a huge statewide dataset nears the 250 KB doc bound
   const copy: TerritoryDataset = { ...ds, hospitals: [...ds.hospitals] };
   while (copy.hospitals.length > 1 && JSON.stringify(copy).length > 245000) {
     copy.hospitals.pop();
@@ -70,7 +78,17 @@ function serializeTerritorySafe(ds: TerritoryDataset): string {
   return JSON.stringify(copy).slice(0, 249500);
 }
 
+function derivePacingStatus(forecast: number, quota: number): RepPacingStatus {
+  if (quota <= 0) return 'on_track';
+  const pct = (forecast / quota) * 100;
+  if (pct >= 105) return 'overachieving';
+  if (pct >= 92) return 'on_track';
+  if (pct >= 78) return 'watch';
+  return 'at_risk';
+}
+
 export default function HomePage() {
+  const [roleView, setRoleView] = useState<AppRoleView>('rep');
   const [user, setUser] = useState<User | null>(null);
   const [authReady, setAuthReady] = useState<boolean>(false);
   const [signingIn, setSigningIn] = useState<boolean>(false);
@@ -82,6 +100,8 @@ export default function HomePage() {
   const [savedDatasets, setSavedDatasets] = useState<TerritoryDataset[]>([DEFAULT_WACO_VALLEY_DATASET]);
   const [activeDatasetId, setActiveDatasetId] = useState<string>(DEFAULT_WACO_VALLEY_DATASET.id);
   const [scenarios, setScenarios] = useState<Record<string, PhysicianScenario>>({});
+  const [accountNotes, setAccountNotes] = useState<AccountNote[]>([]);
+  const [teamReps, setTeamReps] = useState<TeamRep[]>(DEFAULT_TEAM_REPS);
 
   const [quotaUnits, setQuotaUnits] = useState<number>(120);
   const [asp, setAsp] = useState<number>(32000);
@@ -97,15 +117,16 @@ export default function HomePage() {
   const [isBuilding, setIsBuilding] = useState<boolean>(false);
   const [buildError, setBuildError] = useState<string | null>(null);
 
-  // Track known Firestore document paths (`collection/docId`) so updates never mutate immutable `createdAt`
+  // Refs for clean async & listener coordination
   const knownDocsRef = useRef<Set<string>>(new Set());
-  // Store per-dataset saved quota settings loaded from Firestore
   const savedSettingsRef = useRef<Record<string, { quotaUnits: number; asp: number; payerMult: number }>>({});
-  // Debounce timers for rapid slider drags and quota inputs
   const scenarioTimersRef = useRef<Map<string, ReturnType<typeof setTimeout>>>(new Map());
+  const repTimersRef = useRef<Map<string, ReturnType<typeof setTimeout>>>(new Map());
   const settingsTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const activeDatasetIdRef = useRef<string>(activeDatasetId);
   const scenariosRef = useRef<Record<string, PhysicianScenario>>(scenarios);
+  const accountNotesRef = useRef<AccountNote[]>(accountNotes);
+  const teamRepsRef = useRef<TeamRep[]>(teamReps);
 
   useEffect(() => {
     activeDatasetIdRef.current = activeDatasetId;
@@ -114,6 +135,14 @@ export default function HomePage() {
   useEffect(() => {
     scenariosRef.current = scenarios;
   }, [scenarios]);
+
+  useEffect(() => {
+    accountNotesRef.current = accountNotes;
+  }, [accountNotes]);
+
+  useEffect(() => {
+    teamRepsRef.current = teamReps;
+  }, [teamReps]);
 
   const allProducts = useMemo(() => [...customProducts, ...PRODUCT_REPOSITORY], [customProducts]);
 
@@ -127,10 +156,52 @@ export default function HomePage() {
     [dataset.productId, customProducts]
   );
 
-  // Upsert helper that respects immutable fields (`ownerId`, key IDs, `createdAt`) enforced by firestore.rules
+  // Aggregate territory KPIs for Rep View
+  const totals = useMemo(() => {
+    let tam = 0;
+    let current = 0;
+    let simulated = 0;
+    let activeAccounts = 0;
+    for (const h of dataset.hospitals) {
+      const st = computeHospitalStats(h, activeProduct, dataset.id, mode, payerMult, scenarios);
+      tam += st.tam;
+      current += st.current;
+      simulated += st.simulated;
+      if (st.simulated > 0 || st.rawCms > 0) activeAccounts += 1;
+    }
+    return { tam, current, simulated, activeAccounts, totalAccounts: dataset.hospitals.length };
+  }, [dataset, activeProduct, mode, payerMult, scenarios]);
+
+  // Dynamically sync the primary rep row in RSD/AVP view with live Rep View numbers & latest voice note
+  const liveTeamReps = useMemo(() => {
+    const latestNote = accountNotes[0];
+    return teamReps.map(rep => {
+      if (!rep.isPrimaryRep) return rep;
+      return {
+        ...rep,
+        territoryLabel: dataset.territoryLabel,
+        productId: activeProduct.id,
+        productName: activeProduct.name,
+        quotaUnits,
+        asp,
+        currentUnits: totals.current,
+        forecastUnits: totals.simulated,
+        tamUnits: totals.tam,
+        activeAccounts: totals.activeAccounts,
+        totalAccounts: totals.totalAccounts,
+        status: derivePacingStatus(totals.simulated, quotaUnits),
+        linkedDatasetId: dataset.id,
+        recentHighlights: latestNote
+          ? `${latestNote.hospitalName}: ${latestNote.summary.slice(0, 120)}`
+          : rep.recentHighlights,
+      };
+    });
+  }, [teamReps, dataset, activeProduct, quotaUnits, asp, totals, accountNotes]);
+
+  // Firestore Upsert Helper (respects immutable fields & serverTimestamp rules)
   const upsertDocument = useCallback(
     async (
-      colName: 'territories' | 'scenarios' | 'customProducts',
+      colName: 'territories' | 'scenarios' | 'customProducts' | 'accountNotes' | 'teamReps',
       docId: string,
       createFields: Record<string, unknown>,
       mutableFields: Record<string, unknown>
@@ -151,7 +222,6 @@ export default function HomePage() {
             });
             knownDocsRef.current.add(cacheKey);
           } catch (createErr) {
-            // If doc already existed on server before initial snapshot settled, fall back cleanly to updateDoc
             await updateDoc(ref, { ...mutableFields, updatedAt: serverTimestamp() });
             knownDocsRef.current.add(cacheKey);
             void createErr;
@@ -184,23 +254,23 @@ export default function HomePage() {
       const safeDatasetId = (ds.id || 'default').slice(0, 120);
       const docId = sanitizeDocId(`${uid}_${safeDatasetId}`);
       const safeState = (ds.stateCode || 'TX').toUpperCase().replace(/[^A-Z]/g, '').slice(0, 4);
-      const createFields = {
-        ownerId: uid,
-        datasetId: safeDatasetId,
-      };
-      const mutableFields = {
-        territoryLabel: (ds.territoryLabel || 'Custom Territory').slice(0, 140),
-        productId: (ds.productId || prod.id).slice(0, 120),
-        productName: (ds.productName || prod.name).slice(0, 160),
-        company: (ds.company || prod.company).slice(0, 120),
-        category: (ds.category || prod.category).slice(0, 100),
-        stateCode: safeState.length >= 2 ? safeState : 'TX',
-        quotaUnits: Math.min(1000000, Math.max(1, Math.round(Number(qUnits) || 120))),
-        asp: Math.min(10000000, Math.max(1, Math.round(Number(unitAsp) || 32000))),
-        payerMult: Math.min(5.0, Math.max(1.0, Number(Number(pMult || 2.0).toFixed(2)))),
-        datasetJson: serializeTerritorySafe(ds),
-      };
-      await upsertDocument('territories', docId, createFields, mutableFields);
+      await upsertDocument(
+        'territories',
+        docId,
+        { ownerId: uid, datasetId: safeDatasetId },
+        {
+          territoryLabel: (ds.territoryLabel || 'Custom Territory').slice(0, 140),
+          productId: (ds.productId || prod.id).slice(0, 120),
+          productName: (ds.productName || prod.name).slice(0, 160),
+          company: (ds.company || prod.company).slice(0, 120),
+          category: (ds.category || prod.category).slice(0, 100),
+          stateCode: safeState.length >= 2 ? safeState : 'TX',
+          quotaUnits: Math.min(1000000, Math.max(1, Math.round(Number(qUnits) || 120))),
+          asp: Math.min(10000000, Math.max(1, Math.round(Number(unitAsp) || 32000))),
+          payerMult: Math.min(5.0, Math.max(1.0, Number(Number(pMult || 2.0).toFixed(2)))),
+          datasetJson: serializeTerritorySafe(ds),
+        }
+      );
     },
     [upsertDocument]
   );
@@ -219,19 +289,17 @@ export default function HomePage() {
       const safeStage: PhysicianScenario['stage'] = VALID_STAGES.includes(sc.stage) ? sc.stage : 'target';
       const docId = sanitizeDocId(`${uid}_${safeDatasetId}_${safeMode}_${safeNpi}`);
 
-      const createFields = {
-        ownerId: uid,
-        datasetId: safeDatasetId,
-        mode: safeMode,
-        npi: safeNpi,
-      };
-      const mutableFields = {
-        currentUnits: Math.min(100000, Math.max(0, Math.round(Number(sc.current) || 0))),
-        targetUnits: Math.min(100000, Math.max(0, Math.round(Number(sc.target) || 0))),
-        stage: safeStage,
-        notes: String(sc.notes || '').slice(0, 2000),
-      };
-      await upsertDocument('scenarios', docId, createFields, mutableFields);
+      await upsertDocument(
+        'scenarios',
+        docId,
+        { ownerId: uid, datasetId: safeDatasetId, mode: safeMode, npi: safeNpi },
+        {
+          currentUnits: Math.min(100000, Math.max(0, Math.round(Number(sc.current) || 0))),
+          targetUnits: Math.min(100000, Math.max(0, Math.round(Number(sc.target) || 0))),
+          stage: safeStage,
+          notes: String(sc.notes || '').slice(0, 2000),
+        }
+      );
     },
     [upsertDocument]
   );
@@ -240,35 +308,98 @@ export default function HomePage() {
     async (uid: string, prod: MedTechProduct) => {
       const safeProdId = prod.id.slice(0, 120);
       const docId = sanitizeDocId(`${uid}_${safeProdId}`);
-      const createFields = {
-        ownerId: uid,
-        productId: safeProdId,
-      };
-      const mutableFields = {
-        name: (prod.name || 'Custom Product').slice(0, 160),
-        company: (prod.company || 'Custom MedTech').slice(0, 120),
-        category: (prod.category || 'Surgical Robotics & Specialty').slice(0, 100),
-        productJson: JSON.stringify(prod).slice(0, 15900),
-      };
-      await upsertDocument('customProducts', docId, createFields, mutableFields);
+      await upsertDocument(
+        'customProducts',
+        docId,
+        { ownerId: uid, productId: safeProdId },
+        {
+          name: (prod.name || 'Custom Product').slice(0, 160),
+          company: (prod.company || 'Custom MedTech').slice(0, 120),
+          category: (prod.category || 'Surgical Robotics & Specialty').slice(0, 100),
+          productJson: JSON.stringify(prod).slice(0, 15900),
+        }
+      );
     },
     [upsertDocument]
   );
 
-  // Firebase Auth listener + scoped real-time Firestore subscriptions
+  const persistAccountNoteDoc = useCallback(
+    async (uid: string, note: AccountNote) => {
+      const safeNoteId = note.id.slice(0, 120);
+      const safeDatasetId = (note.datasetId || activeDatasetIdRef.current || 'default').slice(0, 120);
+      const safeCcn = (note.ccn || 'UNKNOWN').slice(0, 32);
+      const docId = sanitizeDocId(`${uid}_${safeNoteId}`);
+      await upsertDocument(
+        'accountNotes',
+        docId,
+        { ownerId: uid, noteId: safeNoteId, datasetId: safeDatasetId, ccn: safeCcn },
+        {
+          hospitalName: (note.hospitalName || 'Hospital Account').slice(0, 160),
+          rawTranscript: String(note.rawTranscript || '').slice(0, 8000),
+          summary: String(note.summary || '').slice(0, 1000),
+          organizedJson: JSON.stringify(note.organized).slice(0, 15900),
+          createdAtIso: (note.createdAtIso || new Date().toISOString()).slice(0, 64),
+        }
+      );
+    },
+    [upsertDocument]
+  );
+
+  const persistTeamRepDoc = useCallback(
+    async (uid: string, rep: TeamRep) => {
+      const safeRepId = rep.id.slice(0, 120);
+      const docId = sanitizeDocId(`${uid}_${safeRepId}`);
+      const safeStatus: RepPacingStatus = VALID_REP_STATUSES.includes(rep.status) ? rep.status : 'on_track';
+      await upsertDocument(
+        'teamReps',
+        docId,
+        { ownerId: uid, repId: safeRepId },
+        {
+          repName: (rep.repName || 'Territory Rep').slice(0, 120),
+          territoryLabel: (rep.territoryLabel || 'Territory').slice(0, 140),
+          regionName: (rep.regionName || 'Region').slice(0, 100),
+          productId: (rep.productId || 'edwards-pascal').slice(0, 120),
+          productName: (rep.productName || 'PASCAL Precision').slice(0, 160),
+          quotaUnits: Math.min(1000000, Math.max(1, Math.round(Number(rep.quotaUnits) || 100))),
+          asp: Math.min(10000000, Math.max(1, Math.round(Number(rep.asp) || 10000))),
+          currentUnits: Math.min(1000000, Math.max(0, Math.round(Number(rep.currentUnits) || 0))),
+          forecastUnits: Math.min(1000000, Math.max(0, Math.round(Number(rep.forecastUnits) || 0))),
+          tamUnits: Math.min(5000000, Math.max(0, Math.round(Number(rep.tamUnits) || 0))),
+          activeAccounts: Math.min(10000, Math.max(0, Math.round(Number(rep.activeAccounts) || 0))),
+          totalAccounts: Math.min(10000, Math.max(0, Math.round(Number(rep.totalAccounts) || 0))),
+          status: safeStatus,
+          coachingNotes: String(rep.coachingNotes || '').slice(0, 3000),
+          recentHighlights: String(rep.recentHighlights || '').slice(0, 1000),
+          lat: Math.min(90, Math.max(-90, Number(rep.lat) || 31.0)),
+          lng: Math.min(180, Math.max(-180, Number(rep.lng) || -98.0)),
+          linkedDatasetId: String(rep.linkedDatasetId || '').slice(0, 120),
+          isPrimaryRep: Boolean(rep.isPrimaryRep),
+        }
+      );
+    },
+    [upsertDocument]
+  );
+
+  // Firebase Auth listener + scoped real-time Firestore subscriptions across all 5 collections
   useEffect(() => {
     let unsubTerritories: (() => void) | null = null;
     let unsubScenarios: (() => void) | null = null;
     let unsubProducts: (() => void) | null = null;
+    let unsubNotes: (() => void) | null = null;
+    let unsubTeamReps: (() => void) | null = null;
     let initialTerritoryApplied = false;
 
     const cleanupSnapshots = () => {
       unsubTerritories?.();
       unsubScenarios?.();
       unsubProducts?.();
+      unsubNotes?.();
+      unsubTeamReps?.();
       unsubTerritories = null;
       unsubScenarios = null;
       unsubProducts = null;
+      unsubNotes = null;
+      unsubTeamReps = null;
     };
 
     const unsubAuth = onAuthStateChanged(auth, nextUser => {
@@ -286,10 +417,9 @@ export default function HomePage() {
       const uid = nextUser.uid;
       setAuthNotice(null);
 
-      // 1. Subscribe to user's saved territories
-      const qTerr = query(collection(db, 'territories'), where('ownerId', '==', uid));
+      // 1. Territories
       unsubTerritories = onSnapshot(
-        qTerr,
+        query(collection(db, 'territories'), where('ownerId', '==', uid)),
         snap => {
           const parsedDatasets: TerritoryDataset[] = [];
           const nextSettings: Record<string, { quotaUnits: number; asp: number; payerMult: number }> = {};
@@ -309,7 +439,7 @@ export default function HomePage() {
                   };
                 }
               } catch {
-                // ignore malformed document
+                // ignore malformed doc
               }
             }
           });
@@ -320,7 +450,6 @@ export default function HomePage() {
             setSavedDatasets(prev => {
               const mergedMap = new Map<string, TerritoryDataset>();
               for (const ds of parsedDatasets) mergedMap.set(ds.id, ds);
-              // Keep any newly built local draft not yet saved + always keep default Waco-Valley available
               for (const ds of prev) {
                 if (!mergedMap.has(ds.id)) mergedMap.set(ds.id, ds);
               }
@@ -352,10 +481,9 @@ export default function HomePage() {
         }
       );
 
-      // 2. Subscribe to user's physician scenarios
-      const qScen = query(collection(db, 'scenarios'), where('ownerId', '==', uid));
+      // 2. Physician Scenarios
       unsubScenarios = onSnapshot(
-        qScen,
+        query(collection(db, 'scenarios'), where('ownerId', '==', uid)),
         snap => {
           const remoteScenarios: Record<string, PhysicianScenario> = {};
           snap.forEach(d => {
@@ -384,10 +512,9 @@ export default function HomePage() {
         }
       );
 
-      // 3. Subscribe to user's custom MedTech products
-      const qProd = query(collection(db, 'customProducts'), where('ownerId', '==', uid));
+      // 3. Custom Products
       unsubProducts = onSnapshot(
-        qProd,
+        query(collection(db, 'customProducts'), where('ownerId', '==', uid)),
         snap => {
           const loaded: MedTechProduct[] = [];
           snap.forEach(d => {
@@ -398,7 +525,7 @@ export default function HomePage() {
                 const prod = JSON.parse(data.productJson) as MedTechProduct;
                 if (prod && prod.id && prod.name) loaded.push(prod);
               } catch {
-                // ignore malformed product
+                // ignore
               }
             }
           });
@@ -412,6 +539,88 @@ export default function HomePage() {
           }
         }
       );
+
+      // 4. Account Voice & Field Notes
+      unsubNotes = onSnapshot(
+        query(collection(db, 'accountNotes'), where('ownerId', '==', uid)),
+        snap => {
+          const loaded: AccountNote[] = [];
+          snap.forEach(d => {
+            knownDocsRef.current.add(`accountNotes/${d.id}`);
+            const data = d.data();
+            if (typeof data.organizedJson === 'string') {
+              try {
+                const organized = JSON.parse(data.organizedJson) as OrganizedNotePayload;
+                loaded.push({
+                  id: String(data.noteId || d.id),
+                  datasetId: String(data.datasetId || ''),
+                  ccn: String(data.ccn || ''),
+                  hospitalName: String(data.hospitalName || ''),
+                  rawTranscript: String(data.rawTranscript || ''),
+                  summary: String(data.summary || ''),
+                  organized,
+                  createdAtIso: String(data.createdAtIso || new Date().toISOString()),
+                });
+              } catch {
+                // ignore malformed note
+              }
+            }
+          });
+          loaded.sort((a, b) => b.createdAtIso.localeCompare(a.createdAtIso));
+          setAccountNotes(loaded);
+        },
+        err => {
+          try {
+            handleFirestoreError(err, OperationType.LIST, 'accountNotes');
+          } catch {
+            // logged
+          }
+        }
+      );
+
+      // 5. RSD / AVP Team Reps
+      unsubTeamReps = onSnapshot(
+        query(collection(db, 'teamReps'), where('ownerId', '==', uid)),
+        snap => {
+          const loaded: TeamRep[] = [];
+          snap.forEach(d => {
+            knownDocsRef.current.add(`teamReps/${d.id}`);
+            const data = d.data();
+            loaded.push({
+              id: String(data.repId || d.id),
+              repName: String(data.repName || 'Territory Rep'),
+              territoryLabel: String(data.territoryLabel || ''),
+              regionName: String(data.regionName || 'Region'),
+              productId: String(data.productId || 'edwards-pascal'),
+              productName: String(data.productName || 'PASCAL Precision'),
+              quotaUnits: Number(data.quotaUnits) || 120,
+              asp: Number(data.asp) || 32000,
+              currentUnits: Number(data.currentUnits) || 0,
+              forecastUnits: Number(data.forecastUnits) || 0,
+              tamUnits: Number(data.tamUnits) || 0,
+              activeAccounts: Number(data.activeAccounts) || 0,
+              totalAccounts: Number(data.totalAccounts) || 0,
+              status: (data.status as RepPacingStatus) || 'on_track',
+              coachingNotes: String(data.coachingNotes || ''),
+              recentHighlights: String(data.recentHighlights || ''),
+              lat: Number(data.lat) || 31.0,
+              lng: Number(data.lng) || -98.0,
+              linkedDatasetId: String(data.linkedDatasetId || ''),
+              isPrimaryRep: Boolean(data.isPrimaryRep),
+            });
+          });
+          if (loaded.length > 0) {
+            setTeamReps(loaded);
+          }
+        },
+        err => {
+          try {
+            handleFirestoreError(err, OperationType.LIST, 'teamReps');
+          } catch {
+            // logged
+          }
+        }
+      );
     });
 
     return () => {
@@ -419,6 +628,8 @@ export default function HomePage() {
       unsubAuth();
       for (const timer of scenarioTimersRef.current.values()) clearTimeout(timer);
       scenarioTimersRef.current.clear();
+      for (const timer of repTimersRef.current.values()) clearTimeout(timer);
+      repTimersRef.current.clear();
       if (settingsTimerRef.current) clearTimeout(settingsTimerRef.current);
     };
   }, []);
@@ -432,7 +643,7 @@ export default function HomePage() {
       for (const prod of customProducts) {
         writes.push(persistCustomProductDoc(uid, prod));
       }
-      for (const [key, sc] of Object.entries(scenarios)) {
+      for (const [key, sc] of Object.entries(scenariosRef.current)) {
         const firstColon = key.indexOf(':');
         const secondColon = key.indexOf(':', firstColon + 1);
         if (firstColon > 0 && secondColon > firstColon) {
@@ -441,6 +652,12 @@ export default function HomePage() {
           const npi = key.slice(secondColon + 1);
           writes.push(persistScenarioDoc(uid, dsId, scMode, npi, sc));
         }
+      }
+      for (const note of accountNotesRef.current) {
+        writes.push(persistAccountNoteDoc(uid, note));
+      }
+      for (const rep of teamRepsRef.current) {
+        writes.push(persistTeamRepDoc(uid, rep));
       }
       await Promise.all(writes);
     },
@@ -451,10 +668,11 @@ export default function HomePage() {
       asp,
       payerMult,
       customProducts,
-      scenarios,
       persistTerritoryDoc,
       persistCustomProductDoc,
       persistScenarioDoc,
+      persistAccountNoteDoc,
+      persistTeamRepDoc,
     ]
   );
 
@@ -493,6 +711,8 @@ export default function HomePage() {
     setSavedDatasets([DEFAULT_WACO_VALLEY_DATASET]);
     setActiveDatasetId(DEFAULT_WACO_VALLEY_DATASET.id);
     setScenarios({});
+    setAccountNotes([]);
+    setTeamReps(DEFAULT_TEAM_REPS);
     setQuotaUnits(120);
     setAsp(32000);
     setPayerMult(2.0);
@@ -537,20 +757,6 @@ export default function HomePage() {
     setPayerMult(val);
     scheduleSettingsSync(quotaUnits, asp, val);
   };
-
-  // Aggregate territory KPIs
-  const totals = useMemo(() => {
-    let tam = 0;
-    let current = 0;
-    let simulated = 0;
-    for (const h of dataset.hospitals) {
-      const st = computeHospitalStats(h, activeProduct, dataset.id, mode, payerMult, scenarios);
-      tam += st.tam;
-      current += st.current;
-      simulated += st.simulated;
-    }
-    return { tam, current, simulated };
-  }, [dataset, activeProduct, mode, payerMult, scenarios]);
 
   const handleSelectHospital = useCallback(
     (ccn: string, fly = false) => {
@@ -638,6 +844,145 @@ export default function HomePage() {
     [dataset, activeProduct, quotaUnits, asp, payerMult, persistTerritoryDoc]
   );
 
+  // Account Voice & Field Notes Handlers
+  const handleSaveAccountNote = useCallback(
+    async (note: AccountNote) => {
+      const fullNote: AccountNote = { ...note, datasetId: note.datasetId || dataset.id };
+      const updated = [fullNote, ...accountNotesRef.current.filter(n => n.id !== fullNote.id)];
+      accountNotesRef.current = updated;
+      setAccountNotes(updated);
+
+      const currentUser = auth.currentUser;
+      if (currentUser) {
+        await persistAccountNoteDoc(currentUser.uid, fullNote);
+      } else {
+        setHasUnsavedDraft(true);
+      }
+    },
+    [dataset.id, persistAccountNoteDoc]
+  );
+
+  const handleToggleNoteActionItem = useCallback(
+    (noteId: string, actionIndex: number) => {
+      const target = accountNotesRef.current.find(n => n.id === noteId);
+      if (!target) return;
+      const nextActions = target.organized.actionItems.map((item, idx) =>
+        idx === actionIndex ? { ...item, done: !item.done } : item
+      );
+      const updatedNote: AccountNote = {
+        ...target,
+        organized: { ...target.organized, actionItems: nextActions },
+      };
+      const updatedList = accountNotesRef.current.map(n => (n.id === noteId ? updatedNote : n));
+      accountNotesRef.current = updatedList;
+      setAccountNotes(updatedList);
+
+      const currentUser = auth.currentUser;
+      if (currentUser) {
+        void persistAccountNoteDoc(currentUser.uid, updatedNote);
+      } else {
+        setHasUnsavedDraft(true);
+      }
+    },
+    [persistAccountNoteDoc]
+  );
+
+  const handleDeleteAccountNote = useCallback(async (noteId: string) => {
+    const remaining = accountNotesRef.current.filter(n => n.id !== noteId);
+    accountNotesRef.current = remaining;
+    setAccountNotes(remaining);
+
+    const currentUser = auth.currentUser;
+    if (currentUser) {
+      const docId = sanitizeDocId(`${currentUser.uid}_${noteId.slice(0, 120)}`);
+      const cacheKey = `accountNotes/${docId}`;
+      if (knownDocsRef.current.has(cacheKey)) {
+        try {
+          await deleteDoc(doc(db, 'accountNotes', docId));
+          knownDocsRef.current.delete(cacheKey);
+        } catch (err) {
+          try {
+            handleFirestoreError(err, OperationType.DELETE, cacheKey);
+          } catch {
+            // logged
+          }
+        }
+      }
+    }
+  }, []);
+
+  // RSD / AVP Team Rep Handlers
+  const handleUpdateTeamRep = useCallback(
+    (repId: string, patch: Partial<TeamRep>) => {
+      const target = teamRepsRef.current.find(r => r.id === repId);
+      if (!target) return;
+      const updatedRep: TeamRep = { ...target, ...patch };
+      const updatedList = teamRepsRef.current.map(r => (r.id === repId ? updatedRep : r));
+      teamRepsRef.current = updatedList;
+      setTeamReps(updatedList);
+
+      const currentUser = auth.currentUser;
+      if (!currentUser) {
+        setHasUnsavedDraft(true);
+        return;
+      }
+
+      const prevTimer = repTimersRef.current.get(repId);
+      if (prevTimer) clearTimeout(prevTimer);
+      const timer = setTimeout(() => {
+        repTimersRef.current.delete(repId);
+        void persistTeamRepDoc(currentUser.uid, updatedRep);
+      }, 400);
+      repTimersRef.current.set(repId, timer);
+    },
+    [persistTeamRepDoc]
+  );
+
+  const handleAddTeamRep = useCallback(
+    (newRep: TeamRep) => {
+      const updatedList = [...teamRepsRef.current, newRep];
+      teamRepsRef.current = updatedList;
+      setTeamReps(updatedList);
+
+      const currentUser = auth.currentUser;
+      if (currentUser) {
+        void persistTeamRepDoc(currentUser.uid, newRep);
+      } else {
+        setHasUnsavedDraft(true);
+      }
+    },
+    [persistTeamRepDoc]
+  );
+
+  const handleDeleteTeamRep = useCallback(async (repId: string) => {
+    const prevTimer = repTimersRef.current.get(repId);
+    if (prevTimer) {
+      clearTimeout(prevTimer);
+      repTimersRef.current.delete(repId);
+    }
+    const remaining = teamRepsRef.current.filter(r => r.id !== repId);
+    teamRepsRef.current = remaining;
+    setTeamReps(remaining);
+
+    const currentUser = auth.currentUser;
+    if (currentUser) {
+      const docId = sanitizeDocId(`${currentUser.uid}_${repId.slice(0, 120)}`);
+      const cacheKey = `teamReps/${docId}`;
+      if (knownDocsRef.current.has(cacheKey)) {
+        try {
+          await deleteDoc(doc(db, 'teamReps', docId));
+          knownDocsRef.current.delete(cacheKey);
+        } catch (err) {
+          try {
+            handleFirestoreError(err, OperationType.DELETE, cacheKey);
+          } catch {
+            // logged
+          }
+        }
+      }
+    }
+  }, []);
+
   const handleAutoBuildQuota = () => {
     let needed = quotaUnits - totals.simulated;
     if (needed <= 0) return;
@@ -671,7 +1016,8 @@ export default function HomePage() {
       needed -= add;
     }
 
-    setScenarios(prev => ({ ...prev, ...updates }));
+    scenariosRef.current = { ...scenariosRef.current, ...updates };
+    setScenarios(scenariosRef.current);
     setActiveTab('ranker');
 
     const currentUser = auth.currentUser;
@@ -747,7 +1093,6 @@ export default function HomePage() {
   const handleBuildTerritory = async (product: MedTechProduct, geographyQuery: string) => {
     setBuildError(null);
 
-    // Fast path: if user picked Edwards PASCAL + Waco-to-Valley, load our instant pre-warmed 24-hospital dataset
     if (product.id === 'edwards-pascal' && /waco.*valley/i.test(geographyQuery)) {
       setActiveDatasetId(DEFAULT_WACO_VALLEY_DATASET.id);
       setQuotaUnits(product.defaultQuotaUnits);
@@ -755,6 +1100,7 @@ export default function HomePage() {
       setPayerMult(product.defaultPayerMult);
       setMode('target');
       setSelectedCcn(DEFAULT_WACO_VALLEY_DATASET.hospitals[0].ccn);
+      setRoleView('rep');
       setRepoOpen(false);
       return;
     }
@@ -775,7 +1121,7 @@ export default function HomePage() {
           const j = JSON.parse(errText);
           if (j?.error) msg = j.error;
         } catch {
-          // non-json response
+          // non-json
         }
         setBuildError(msg);
         return;
@@ -800,6 +1146,7 @@ export default function HomePage() {
       setMode('target');
       setSelectedCcn(built.hospitals[0].ccn);
       setActiveTab('hospital');
+      setRoleView('rep');
       setRepoOpen(false);
 
       const currentUser = auth.currentUser;
@@ -822,6 +1169,27 @@ export default function HomePage() {
     }
   };
 
+  // Drill down from RSD / AVP view directly into a rep's live territory map
+  const handleInspectRepTerritory = async (rep: TeamRep) => {
+    if (rep.isPrimaryRep) {
+      setRoleView('rep');
+      return;
+    }
+    if (rep.linkedDatasetId) {
+      const existing = savedDatasets.find(d => d.id === rep.linkedDatasetId);
+      if (existing) {
+        setActiveDatasetId(existing.id);
+        setQuotaUnits(rep.quotaUnits);
+        setAsp(rep.asp);
+        if (existing.hospitals[0]) setSelectedCcn(existing.hospitals[0].ccn);
+        setRoleView('rep');
+        return;
+      }
+    }
+    const prod = findProductById(rep.productId, customProducts) || activeProduct;
+    await handleBuildTerritory(prod, rep.territoryLabel);
+  };
+
   return (
     <div className="app-shell">
       {/* Sticky Apple Translucent Top Bar */}
@@ -837,24 +1205,48 @@ export default function HomePage() {
             </div>
           </div>
 
-          {/* Active Product + Territory Selector Pill */}
-          <button
-            type="button"
-            id="btn-open-product-repo"
-            className="context-pill"
-            onClick={() => setRepoOpen(true)}
-            title="Switch MedTech company, product, or territory geography"
-          >
-            <span className="context-pill-company">{activeProduct.company}</span>
-            <span>{activeProduct.name}</span>
-            <span style={{ color: 'var(--text-tertiary)' }}>·</span>
-            <span style={{ color: 'var(--text-secondary)' }}>{dataset.territoryLabel}</span>
-            <ChevronDown size={15} color="var(--text-tertiary)" />
-          </button>
+          {/* Role Switcher: Rep View vs. RSD / AVP Leadership View */}
+          <div className="seg-control" role="tablist" aria-label="Workspace View" style={{ flexShrink: 0 }}>
+            <button
+              type="button"
+              id="btn-view-rep"
+              className={`seg-btn${roleView === 'rep' ? ' active' : ''}`}
+              onClick={() => setRoleView('rep')}
+            >
+              Rep View
+            </button>
+            <button
+              type="button"
+              id="btn-view-leadership"
+              className={`seg-btn${roleView === 'leadership' ? ' active' : ''}`}
+              onClick={() => setRoleView('leadership')}
+              style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}
+            >
+              <Users size={12} />
+              RSD / AVP
+            </button>
+          </div>
+
+          {/* Active Product + Territory Selector Pill (Rep View) */}
+          {roleView === 'rep' && (
+            <button
+              type="button"
+              id="btn-open-product-repo"
+              className="context-pill"
+              onClick={() => setRepoOpen(true)}
+              title="Switch MedTech company, product, or territory geography"
+            >
+              <span className="context-pill-company">{activeProduct.company}</span>
+              <span>{activeProduct.name}</span>
+              <span style={{ color: 'var(--text-tertiary)' }}>·</span>
+              <span style={{ color: 'var(--text-secondary)' }}>{dataset.territoryLabel}</span>
+              <ChevronDown size={15} color="var(--text-tertiary)" />
+            </button>
+          )}
 
           {/* Actions */}
           <div className="nav-actions">
-            {savedDatasets.length > 1 && (
+            {roleView === 'rep' && savedDatasets.length > 1 && (
               <select
                 aria-label="Saved Territories"
                 value={dataset.id}
@@ -898,25 +1290,29 @@ export default function HomePage() {
               Product Repo
             </button>
 
-            <button
-              type="button"
-              className="btn-secondary"
-              onClick={handleResetScenario}
-              title="Reset current What-If sliders to baseline"
-            >
-              <RotateCcw size={14} />
-              Reset
-            </button>
+            {roleView === 'rep' && (
+              <>
+                <button
+                  type="button"
+                  className="btn-secondary"
+                  onClick={handleResetScenario}
+                  title="Reset current What-If sliders to baseline"
+                >
+                  <RotateCcw size={14} />
+                  Reset
+                </button>
 
-            <button
-              type="button"
-              id="btn-auto-build-quota"
-              className="btn-primary"
-              onClick={handleAutoBuildQuota}
-            >
-              <Sparkles size={14} />
-              Auto-Build 100%
-            </button>
+                <button
+                  type="button"
+                  id="btn-auto-build-quota"
+                  className="btn-primary"
+                  onClick={handleAutoBuildQuota}
+                >
+                  <Sparkles size={14} />
+                  Auto-Build 100%
+                </button>
+              </>
+            )}
 
             {/* Google Sign-In / Signed-In Cloud Sync Pill */}
             {authReady && !user && (
@@ -926,7 +1322,7 @@ export default function HomePage() {
                 className="btn-secondary"
                 disabled={signingIn}
                 onClick={handleSavePlanClick}
-                title="Sign in with Google to save your territories, scenarios, and notes"
+                title="Sign in with Google to save your territories, voice notes, and team rollup"
               >
                 <LogIn size={14} />
                 {signingIn ? 'Signing in…' : hasUnsavedDraft ? 'Save Plan' : 'Sign In'}
@@ -1004,55 +1400,75 @@ export default function HomePage() {
 
       {/* Workspace */}
       <main className="workspace">
-        {/* Quota Ring & Command Strip */}
-        <QuotaCommandBar
-          product={activeProduct}
-          tamUnits={totals.tam}
-          currentUnits={totals.current}
-          simulatedUnits={totals.simulated}
-          quotaUnits={quotaUnits}
-          asp={asp}
-          payerMult={payerMult}
-          cadence={cadence}
-          mode={mode}
-          onQuotaUnitsChange={handleQuotaUnitsChange}
-          onAspChange={handleAspChange}
-          onPayerMultChange={handlePayerMultChange}
-          onCadenceChange={setCadence}
-          onModeChange={setMode}
-        />
-
-        {/* Spatial Split: Interactive Map + Apple Inspector Sheet */}
-        <div className="spatial-grid">
-          <TerritoryMap
-            dataset={dataset}
-            product={activeProduct}
-            mode={mode}
+        {roleView === 'leadership' ? (
+          <LeadershipDashboard
+            reps={liveTeamReps}
+            products={allProducts}
+            activeProduct={activeProduct}
             cadence={cadence}
-            payerMult={payerMult}
-            scenarios={scenarios}
-            selectedCcn={selectedCcn}
-            onSelectHospital={(ccn) => handleSelectHospital(ccn, false)}
-            flyRequest={flyRequest}
+            isBuildingTerritory={isBuilding}
+            onUpdateRep={handleUpdateTeamRep}
+            onAddRep={handleAddTeamRep}
+            onDeleteRep={handleDeleteTeamRep}
+            onInspectRepTerritory={handleInspectRepTerritory}
           />
+        ) : (
+          <>
+            {/* Quota Ring & Command Strip */}
+            <QuotaCommandBar
+              product={activeProduct}
+              tamUnits={totals.tam}
+              currentUnits={totals.current}
+              simulatedUnits={totals.simulated}
+              quotaUnits={quotaUnits}
+              asp={asp}
+              payerMult={payerMult}
+              cadence={cadence}
+              mode={mode}
+              onQuotaUnitsChange={handleQuotaUnitsChange}
+              onAspChange={handleAspChange}
+              onPayerMultChange={handlePayerMultChange}
+              onCadenceChange={setCadence}
+              onModeChange={setMode}
+            />
 
-          <AccountInspector
-            dataset={dataset}
-            product={activeProduct}
-            mode={mode}
-            cadence={cadence}
-            quotaUnits={quotaUnits}
-            asp={asp}
-            payerMult={payerMult}
-            scenarios={scenarios}
-            selectedCcn={selectedCcn}
-            activeTab={activeTab}
-            onTabChange={setActiveTab}
-            onSelectHospital={handleSelectHospital}
-            onUpdateScenario={handleUpdateScenario}
-            onAddPhysician={handleAddPhysician}
-          />
-        </div>
+            {/* Spatial Split: Interactive Map + Apple Inspector Sheet */}
+            <div className="spatial-grid">
+              <TerritoryMap
+                dataset={dataset}
+                product={activeProduct}
+                mode={mode}
+                cadence={cadence}
+                payerMult={payerMult}
+                scenarios={scenarios}
+                selectedCcn={selectedCcn}
+                onSelectHospital={(ccn) => handleSelectHospital(ccn, false)}
+                flyRequest={flyRequest}
+              />
+
+              <AccountInspector
+                dataset={dataset}
+                product={activeProduct}
+                mode={mode}
+                cadence={cadence}
+                quotaUnits={quotaUnits}
+                asp={asp}
+                payerMult={payerMult}
+                scenarios={scenarios}
+                accountNotes={accountNotes}
+                selectedCcn={selectedCcn}
+                activeTab={activeTab}
+                onTabChange={setActiveTab}
+                onSelectHospital={handleSelectHospital}
+                onUpdateScenario={handleUpdateScenario}
+                onAddPhysician={handleAddPhysician}
+                onSaveAccountNote={handleSaveAccountNote}
+                onToggleNoteActionItem={handleToggleNoteActionItem}
+                onDeleteAccountNote={handleDeleteAccountNote}
+              />
+            </div>
+          </>
+        )}
 
         {/* Clean Footnote */}
         <footer
@@ -1070,8 +1486,8 @@ export default function HomePage() {
           <span>
             {dataset.yoySummary ? `${dataset.yoySummary} · ` : ''}
             {user
-              ? 'Your territories, What-If sliders, custom doctors & field notes sync automatically across devices.'
-              : 'Sign in with Google to save and sync your territories, quota scenarios, and field notes.'}
+              ? 'Your territories, voice notes, rep rollups & coaching plans sync automatically across devices.'
+              : 'Sign in with Google to save and sync your territories, voice call notes, and regional rep rollups.'}
           </span>
         </footer>
       </main>

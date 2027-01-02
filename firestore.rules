@@ -2,53 +2,27 @@ rules_version = '2';
 
 // Assumed Data Model:
 // 1. Collection `territories` (ID: `{ownerId}_{datasetId}`):
-//    - ownerId: string (required, immutable, == request.auth.uid, size 1..128)
-//    - datasetId: string (required, immutable, size 1..120)
-//    - territoryLabel: string (required, size 1..140)
-//    - productId: string (required, size 1..120)
-//    - productName: string (required, size 1..160)
-//    - company: string (required, size 1..120)
-//    - category: string (required, size 1..100)
-//    - stateCode: string (required, size 2..4)
-//    - quotaUnits: number (required, 1..1000000)
-//    - asp: number (required, 1..10000000)
-//    - payerMult: number (required, 1.0..5.0)
-//    - datasetJson: string (required, size 2..250000)
-//    - createdAt: timestamp (required, immutable)
-//    - updatedAt: timestamp (required)
-//
+//    - ownerId, datasetId, territoryLabel, productId, productName, company, category,
+//      stateCode, quotaUnits, asp, payerMult, datasetJson, createdAt, updatedAt
 // 2. Collection `scenarios` (ID: `{ownerId}_{datasetId}_{mode}_{npi}`):
-//    - ownerId: string (required, immutable, == request.auth.uid, size 1..128)
-//    - datasetId: string (required, immutable, size 1..120)
-//    - mode: string (required, immutable, enum: 'target' | 'adjacent' | 'all')
-//    - npi: string (required, immutable, size 1..64)
-//    - currentUnits: number (required, 0..100000)
-//    - targetUnits: number (required, 0..100000)
-//    - stage: string (required, enum: 'target' | 'evaluating' | 'converting' | 'champion')
-//    - notes: string (required, size 0..2000)
-//    - createdAt: timestamp (required, immutable)
-//    - updatedAt: timestamp (required)
-//
+//    - ownerId, datasetId, mode, npi, currentUnits, targetUnits, stage, notes,
+//      createdAt, updatedAt
 // 3. Collection `customProducts` (ID: `{ownerId}_{productId}`):
-//    - ownerId: string (required, immutable, == request.auth.uid, size 1..128)
-//    - productId: string (required, immutable, size 1..120)
-//    - name: string (required, size 1..160)
-//    - company: string (required, size 1..120)
-//    - category: string (required, size 1..100)
-//    - productJson: string (required, size 2..16000)
-//    - createdAt: timestamp (required, immutable)
-//    - updatedAt: timestamp (required)
+//    - ownerId, productId, name, company, category, productJson, createdAt, updatedAt
+// 4. Collection `accountNotes` (ID: `{ownerId}_{noteId}`):
+//    - ownerId, noteId, datasetId, ccn, hospitalName, rawTranscript, summary,
+//      organizedJson, createdAtIso, createdAt, updatedAt
+// 5. Collection `teamReps` (ID: `{ownerId}_{repId}`):
+//    - ownerId, repId, repName, territoryLabel, regionName, productId, productName,
+//      quotaUnits, asp, currentUnits, forecastUnits, tamUnits, activeAccounts,
+//      totalAccounts, status, coachingNotes, recentHighlights, lat, lng,
+//      linkedDatasetId, isPrimaryRep, createdAt, updatedAt
 //
 // Access Matrix:
-// - `territories`: get/list/delete -> owner only (`resource.data.ownerId == request.auth.uid`);
-//   create -> authenticated owner (`request.resource.data.ownerId == request.auth.uid` + `isValidTerritory`);
-//   update -> owner only (`isValidTerritory` + immutable `ownerId`, `datasetId`, `createdAt`).
-// - `scenarios`: get/list/delete -> owner only (`resource.data.ownerId == request.auth.uid`);
-//   create -> authenticated owner (`request.resource.data.ownerId == request.auth.uid` + `isValidScenario`);
-//   update -> owner only (`isValidScenario` + immutable `ownerId`, `datasetId`, `mode`, `npi`, `createdAt`).
-// - `customProducts`: get/list/delete -> owner only (`resource.data.ownerId == request.auth.uid`);
-//   create -> authenticated owner (`request.resource.data.ownerId == request.auth.uid` + `isValidCustomProduct`);
-//   update -> owner only (`isValidCustomProduct` + immutable `ownerId`, `productId`, `createdAt`).
+// - All 5 collections are strictly owner-scoped (`resource.data.ownerId == request.auth.uid`),
+//   require owner-prefixed doc IDs on create (`{uid}_...`), enforce server `request.time`
+//   timestamps, protect immutable key/ownership/createdAt fields on update, and enforce
+//   strict hasAll/hasOnly schema validation + size/range bounds.
 // - All other paths: default deny.
 
 service cloud.firestore {
@@ -146,6 +120,70 @@ service cloud.firestore {
         && data.updatedAt is timestamp;
     }
 
+    function isValidAccountNote(data) {
+      return data.keys().hasAll([
+          'ownerId', 'noteId', 'datasetId', 'ccn', 'hospitalName',
+          'rawTranscript', 'summary', 'organizedJson', 'createdAtIso',
+          'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerId', 'noteId', 'datasetId', 'ccn', 'hospitalName',
+          'rawTranscript', 'summary', 'organizedJson', 'createdAtIso',
+          'createdAt', 'updatedAt'
+        ])
+        && isNonEmptyString(data.ownerId, 128)
+        && isNonEmptyString(data.noteId, 120)
+        && isNonEmptyString(data.datasetId, 120)
+        && isNonEmptyString(data.ccn, 32)
+        && isNonEmptyString(data.hospitalName, 160)
+        && data.rawTranscript is string && data.rawTranscript.size() <= 8000
+        && data.summary is string && data.summary.size() <= 1000
+        && data.organizedJson is string && data.organizedJson.size() >= 2 && data.organizedJson.size() <= 16000
+        && isNonEmptyString(data.createdAtIso, 64)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidTeamRep(data) {
+      return data.keys().hasAll([
+          'ownerId', 'repId', 'repName', 'territoryLabel', 'regionName',
+          'productId', 'productName', 'quotaUnits', 'asp', 'currentUnits',
+          'forecastUnits', 'tamUnits', 'activeAccounts', 'totalAccounts',
+          'status', 'coachingNotes', 'recentHighlights', 'lat', 'lng',
+          'linkedDatasetId', 'isPrimaryRep', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerId', 'repId', 'repName', 'territoryLabel', 'regionName',
+          'productId', 'productName', 'quotaUnits', 'asp', 'currentUnits',
+          'forecastUnits', 'tamUnits', 'activeAccounts', 'totalAccounts',
+          'status', 'coachingNotes', 'recentHighlights', 'lat', 'lng',
+          'linkedDatasetId', 'isPrimaryRep', 'createdAt', 'updatedAt'
+        ])
+        && isNonEmptyString(data.ownerId, 128)
+        && isNonEmptyString(data.repId, 120)
+        && isNonEmptyString(data.repName, 120)
+        && isNonEmptyString(data.territoryLabel, 140)
+        && isNonEmptyString(data.regionName, 100)
+        && isNonEmptyString(data.productId, 120)
+        && isNonEmptyString(data.productName, 160)
+        && data.quotaUnits is number && data.quotaUnits >= 1 && data.quotaUnits <= 1000000
+        && data.asp is number && data.asp >= 1 && data.asp <= 10000000
+        && data.currentUnits is number && data.currentUnits >= 0 && data.currentUnits <= 1000000
+        && data.forecastUnits is number && data.forecastUnits >= 0 && data.forecastUnits <= 1000000
+        && data.tamUnits is number && data.tamUnits >= 0 && data.tamUnits <= 5000000
+        && data.activeAccounts is number && data.activeAccounts >= 0 && data.activeAccounts <= 10000
+        && data.totalAccounts is number && data.totalAccounts >= 0 && data.totalAccounts <= 10000
+        && data.status in ['overachieving', 'on_track', 'watch', 'at_risk']
+        && data.coachingNotes is string && data.coachingNotes.size() <= 3000
+        && data.recentHighlights is string && data.recentHighlights.size() <= 1000
+        && data.lat is number && data.lat >= -90 && data.lat <= 90
+        && data.lng is number && data.lng >= -180 && data.lng <= 180
+        && data.linkedDatasetId is string && data.linkedDatasetId.size() <= 120
+        && data.isPrimaryRep is bool
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
     match /territories/{territoryDocId} {
       allow get, list: if isDocOwner();
       allow create: if isRequestOwner()
@@ -184,6 +222,34 @@ service cloud.firestore {
       allow update: if isDocOwner()
         && isValidCustomProduct(request.resource.data)
         && areImmutableFieldsUnchanged(['ownerId', 'productId', 'createdAt'])
+        && request.resource.data.updatedAt == request.time;
+      allow delete: if isDocOwner();
+    }
+
+    match /accountNotes/{noteDocId} {
+      allow get, list: if isDocOwner();
+      allow create: if isRequestOwner()
+        && hasOwnerDocPrefix(noteDocId)
+        && isValidAccountNote(request.resource.data)
+        && request.resource.data.createdAt == request.time
+        && request.resource.data.updatedAt == request.time;
+      allow update: if isDocOwner()
+        && isValidAccountNote(request.resource.data)
+        && areImmutableFieldsUnchanged(['ownerId', 'noteId', 'datasetId', 'ccn', 'createdAt'])
+        && request.resource.data.updatedAt == request.time;
+      allow delete: if isDocOwner();
+    }
+
+    match /teamReps/{repDocId} {
+      allow get, list: if isDocOwner();
+      allow create: if isRequestOwner()
+        && hasOwnerDocPrefix(repDocId)
+        && isValidTeamRep(request.resource.data)
+        && request.resource.data.createdAt == request.time
+        && request.resource.data.updatedAt == request.time;
+      allow update: if isDocOwner()
+        && isValidTeamRep(request.resource.data)
+        && areImmutableFieldsUnchanged(['ownerId', 'repId', 'createdAt'])
         && request.resource.data.updatedAt == request.time;
       allow delete: if isDocOwner();
     }

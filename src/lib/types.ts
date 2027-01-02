@@ -83,6 +83,60 @@ export interface PhysicianScenario {
   notes?: string;
 }
 
+export type NoteSentiment = 'positive' | 'neutral' | 'attention';
+
+export interface AccountNoteActionItem {
+  text: string;
+  done: boolean;
+}
+
+export interface OrganizedNotePayload {
+  keyIntel: string[];
+  stakeholders: string[];
+  objections: string[];
+  actionItems: AccountNoteActionItem[];
+  sentiment: NoteSentiment;
+  recordedViaVoice: boolean;
+  durationSec?: number;
+}
+
+export interface AccountNote {
+  id: string;
+  datasetId: string;
+  ccn: string;
+  hospitalName: string;
+  rawTranscript: string;
+  summary: string;
+  organized: OrganizedNotePayload;
+  createdAtIso: string;
+}
+
+export type RepPacingStatus = 'overachieving' | 'on_track' | 'watch' | 'at_risk';
+
+export interface TeamRep {
+  id: string;
+  repName: string;
+  territoryLabel: string;
+  regionName: string;
+  productId: string;
+  productName: string;
+  quotaUnits: number;
+  asp: number;
+  currentUnits: number;
+  forecastUnits: number;
+  tamUnits: number;
+  activeAccounts: number;
+  totalAccounts: number;
+  status: RepPacingStatus;
+  coachingNotes: string;
+  recentHighlights: string;
+  lat: number;
+  lng: number;
+  linkedDatasetId?: string;
+  isPrimaryRep?: boolean;
+}
+
+export type AppRoleView = 'rep' | 'leadership';
 export type VolumeCadence = 'year' | 'month' | 'week';
 export type VolumeMode = 'target' | 'adjacent' | 'all';
 export type BasemapStyle = 'voyager' | 'positron' | 'dark';
